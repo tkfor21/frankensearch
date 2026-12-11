@@ -632,6 +632,246 @@ fn semantic_search_reports_model_stages() {
     );
 }
 
+/// The bundle manifest at a generation's top level. Admission reads it as a
+/// bounded record, not through the hashed inventory it describes.
+const BUNDLE_MANIFEST: &str = "FSFS-BUNDLE.json";
+/// Top-level control artifacts the candidate copy skips (`copy_tree`).
+const COPY_EXCLUDED: [&str; 4] = [
+    BUNDLE_MANIFEST,
+    "FSFS-REUSE.json",
+    "FSFS-LEGACY-REUSE.json",
+    "index_checkpoint.json",
+];
+
+/// Byte and file totals of one generation directory.
+#[derive(Debug, Default)]
+struct TreeSizes {
+    /// Every regular file, recursively.
+    files: u64,
+    /// Every directory, the generation root included.
+    dirs: u64,
+    /// Summed length of every regular file.
+    all: u64,
+    /// Summed length of every file that is not a Quill segment.
+    non_segment: u64,
+    /// Quill segment files.
+    segments: u64,
+    /// Length of the bundle manifest.
+    manifest: u64,
+    /// Top-level control artifacts the candidate copy skips: count and length.
+    excluded_files: u64,
+    excluded: u64,
+}
+
+fn is_segment(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("seg-") && name.ends_with(".fslx"))
+}
+
+fn add_tree_sizes(directory: &Path, top: bool, sizes: &mut TreeSizes) {
+    sizes.dirs += 1;
+    for entry in fs::read_dir(directory).expect("generation folder") {
+        let path = entry.expect("entry").path();
+        let metadata = fs::symlink_metadata(&path).expect("metadata");
+        if metadata.is_dir() {
+            add_tree_sizes(&path, false, sizes);
+            continue;
+        }
+        let name = path.file_name().and_then(|name| name.to_str());
+        sizes.files += 1;
+        sizes.all += metadata.len();
+        if is_segment(&path) {
+            sizes.segments += 1;
+        } else {
+            sizes.non_segment += metadata.len();
+        }
+        if top && name == Some(BUNDLE_MANIFEST) {
+            sizes.manifest = metadata.len();
+        }
+        if top && name.is_some_and(|name| COPY_EXCLUDED.contains(&name)) {
+            sizes.excluded_files += 1;
+            sizes.excluded += metadata.len();
+        }
+    }
+}
+
+fn tree_sizes(directory: &Path) -> TreeSizes {
+    let mut sizes = TreeSizes::default();
+    add_tree_sizes(directory, true, &mut sizes);
+    sizes
+}
+
+fn generation_dirs(store: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(store.join("generations"))
+        .expect("generations folder")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// The only generation in a freshly indexed store.
+fn sole_generation(store: &Path) -> PathBuf {
+    let dirs = generation_dirs(store);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    dirs.into_iter().next().expect("one generation")
+}
+
+fn stage_lines<'a>(lines: &'a [Value], stage: &str) -> Vec<&'a Value> {
+    lines.iter().filter(|line| line["stage"] == stage).collect()
+}
+
+fn counter(line: &Value, field: &str) -> u64 {
+    line[field]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{field} in {line}"))
+}
+
+fn print_lines(lines: &[Value]) {
+    for line in lines {
+        eprintln!(
+            "{:<20} read_bytes={:>8} write_bytes={:>8} files={:>4} syncs={:>4}",
+            line["stage"].as_str().unwrap_or("?"),
+            counter(line, "read_bytes"),
+            counter(line, "write_bytes"),
+            counter(line, "files"),
+            counter(line, "syncs"),
+        );
+    }
+}
+
+#[test]
+fn delete_counts_flushes_and_bytes() {
+    let fixture = Fixture::lexical_store();
+    let predecessor = sole_generation(&fixture.store);
+    let before = tree_sizes(&predecessor);
+    let timing = fixture.timing_path();
+    let output = execute(fixture.command("delete", "json").env(TIMING_ENV, &timing));
+    let value = json_output(&output, true);
+    assert_eq!(value["data"]["deleted"], 1, "{value}");
+    let candidate = PathBuf::from(
+        value["data"]["generation_path"]
+            .as_str()
+            .expect("generation_path"),
+    );
+    let after = tree_sizes(&candidate);
+    let lines = report_lines(&timing);
+    eprintln!("predecessor {before:?}\ncandidate {after:?}");
+    print_lines(&lines);
+
+    // `seal_flush` syncs every file and directory of the sealed candidate
+    // (`sync_tree`), then the generations folder.
+    let seal_flush = stage_lines(&lines, "seal_flush");
+    assert_eq!(seal_flush.len(), 1);
+    assert!(counter(seal_flush[0], "syncs") >= after.files);
+    assert_eq!(
+        counter(seal_flush[0], "syncs"),
+        after.files + after.dirs + 1
+    );
+
+    // The first `admit_hash` line is the first hash in this process, so the
+    // digest memo is empty and every inventory file is read. The inventory is
+    // every file except the bundle manifest it is stored in, so the brief's
+    // "equals all files" is short by exactly the manifest.
+    let admit = stage_lines(&lines, "admit_hash");
+    assert_eq!(admit.len(), 3);
+    assert_eq!(
+        counter(admit[0], "read_bytes"),
+        before.all - before.manifest
+    );
+    assert_eq!(counter(admit[0], "files"), before.files - 1);
+
+    // `copy_candidate` byte-copies the predecessor's non-segment files (the
+    // segments are hard-linked) except the top-level control artifacts
+    // `copy_tree` skips: the bundle manifest and the reuse receipt here. So the
+    // brief's "equals all non-segment files" is short by those. Each copied
+    // byte is read twice (copy pass, verification pass). The second
+    // `admit_hash` line runs inside this stage (`store.active`), and any bytes
+    // it reads on a digest-memo miss are part of this stage's reads too.
+    let copy = stage_lines(&lines, "copy_candidate");
+    assert_eq!(copy.len(), 1);
+    let copied = before.non_segment - before.excluded;
+    assert_eq!(counter(copy[0], "write_bytes"), copied);
+    assert_eq!(
+        counter(copy[0], "read_bytes"),
+        2 * copied + counter(admit[1], "read_bytes")
+    );
+    // One sync per copied file and one per copied directory.
+    let copied_files = before.files - before.segments - before.excluded_files;
+    assert_eq!(counter(copy[0], "syncs"), copied_files + before.dirs);
+
+    // `quill_publish` is two lines per mutation (flush, then
+    // `finish_bulk_load`). The brief's five syncs is the first line alone.
+    let publish = stage_lines(&lines, "quill_publish");
+    assert_eq!(publish.len(), 2);
+    assert_eq!(counter(publish[0], "syncs"), 5);
+    assert_eq!(counter(publish[1], "syncs"), 6);
+}
+
+#[test]
+fn search_counts_admit_bytes() {
+    let fixture = Fixture::lexical_store();
+    let generation = sole_generation(&fixture.store);
+    let sizes = tree_sizes(&generation);
+    let timing = fixture.timing_path();
+    let output = execute(
+        fixture
+            .command("search", "json")
+            .arg("--no-daemon")
+            .env(TIMING_ENV, &timing),
+    );
+    json_output(&output, true);
+    let lines = report_lines(&timing);
+    eprintln!("generation {sizes:?}");
+    print_lines(&lines);
+    // A fresh process reads every inventory file; the bundle manifest is not
+    // in its own inventory, so the brief's "generation's total size" is short
+    // by exactly the manifest.
+    let admit = stage_lines(&lines, "admit_hash");
+    assert_eq!(admit.len(), 1);
+    assert_eq!(counter(admit[0], "read_bytes"), sizes.all - sizes.manifest);
+    assert_eq!(counter(admit[0], "files"), sizes.files - 1);
+    assert_eq!(counter(admit[0], "syncs"), 0);
+}
+
+#[test]
+#[ignore = "requires FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR with a verified Potion cache"]
+fn semantic_delete_counts_vector_rewrite_io() {
+    let fixture = Fixture::semantic_store();
+    let timing = fixture.timing_path();
+    let output = execute(fixture.command("delete", "json").env(TIMING_ENV, &timing));
+    let value = json_output(&output, true);
+    assert_eq!(value["data"]["deleted"], 1, "{value}");
+    let candidate = PathBuf::from(
+        value["data"]["generation_path"]
+            .as_str()
+            .expect("generation_path"),
+    );
+    let after = tree_sizes(&candidate);
+    let lines = report_lines(&timing);
+    eprintln!("candidate {after:?}");
+    print_lines(&lines);
+    let fsvi = fs::metadata(candidate.join("vector/index.fsvi"))
+        .expect("vector index")
+        .len();
+    let sidecar = fs::metadata(candidate.join("vector/index.fsvi.fec"))
+        .expect("vector sidecar")
+        .len();
+    eprintln!("index.fsvi {fsvi} index.fsvi.fec {sidecar}");
+    // The rewrite's staged file is the published vector index.
+    let rewrite = stage_lines(&lines, "vector_rewrite");
+    assert_eq!(rewrite.len(), 1);
+    assert_eq!(counter(rewrite[0], "write_bytes"), fsvi);
+    assert!(counter(rewrite[0], "syncs") >= 1, "{}", rewrite[0]);
+    // One sidecar: its staged file and its folder are synced.
+    let encode = stage_lines(&lines, "sidecar_encode");
+    assert_eq!(encode.len(), 1);
+    assert_eq!(counter(encode[0], "write_bytes"), sidecar);
+    assert_eq!(counter(encode[0], "syncs"), 2);
+}
+
 #[test]
 fn unwritable_timing_path_does_not_fail_the_command() {
     let fixture = Fixture::lexical_store();

@@ -1481,6 +1481,7 @@ fn append_wal_batch_for_generation(
             #[cfg(test)]
             append_io_checkpoint(WalAppendIoStage::FileSync)?;
             writer.file.sync_all()?;
+            frankensearch_core::exp::count_sync();
             if created_fresh {
                 // The new directory entry is part of a durable first append.
                 #[cfg(unix)]
@@ -1599,6 +1600,7 @@ fn rollback_append(
     #[cfg(test)]
     append_io_checkpoint(WalAppendIoStage::RollbackSync)?;
     file.sync_all()
+        .inspect(|()| frankensearch_core::exp::count_sync())
 }
 
 #[cfg(test)]

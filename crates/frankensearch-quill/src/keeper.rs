@@ -10212,6 +10212,7 @@ fn acquire_writer_admission(directory: &Path) -> Result<Arc<WriterAdmissionInner
             path: directory.to_path_buf(),
             source,
         })?;
+    frankensearch_core::exp::count_sync();
     admission.ensure_directory_identity()?;
     Ok(admission)
 }
@@ -10256,6 +10257,7 @@ fn acquire_writer_admission(directory: &Path) -> Result<Arc<WriterAdmissionInner
             path: lock_path.clone(),
             source,
         })?;
+    frankensearch_core::exp::count_sync();
     let admission = Arc::new(WriterAdmissionInner {
         directory: directory.to_path_buf(),
         directory_file,
@@ -10428,6 +10430,7 @@ fn publish_writer_lock_record(
             path: temporary_path.clone(),
             source,
         })?;
+    frankensearch_core::exp::count_sync();
     flock(&file, FlockOperation::NonBlockingLockExclusive)
         .map_err(io::Error::from)
         .map_err(|source| KeeperError::Io {
@@ -10466,6 +10469,7 @@ fn publish_writer_lock_record(
             path: directory.to_path_buf(),
             source,
         })?;
+    frankensearch_core::exp::count_sync();
     if !writer_lock_path_matches(path, metadata.dev(), metadata.ino())? {
         return Err(KeeperError::WriterLockCorrupted {
             path: path.to_path_buf(),
@@ -11498,6 +11502,7 @@ fn open_verified_segment(
             source,
         })?;
     let file_xxh3 = fully_verified_file_witness(path, &reader)?;
+    frankensearch_core::exp::count_read(reader.file_len());
     validate_segment_witnesses(path, manifest, &reader, || Ok(file_xxh3))
 }
 
@@ -15284,6 +15289,7 @@ impl GenerationClaimGuard {
             path: path.clone(),
             source,
         })?;
+        frankensearch_core::exp::count_sync();
         admission
             .directory_file
             .sync_all()
@@ -15292,6 +15298,7 @@ impl GenerationClaimGuard {
                 path: admission.directory.clone(),
                 source,
             })?;
+        frankensearch_core::exp::count_sync();
         admission.ensure_directory_identity()?;
         Ok(Self {
             admission,
@@ -15399,7 +15406,11 @@ fn release_generation_claim(claim: &GenerationClaimGuard) {
     )
     .is_ok()
     {
-        let _ = claim.admission.directory_file.sync_all();
+        let _ = claim
+            .admission
+            .directory_file
+            .sync_all()
+            .inspect(|()| frankensearch_core::exp::count_sync());
     }
 }
 
@@ -16757,6 +16768,7 @@ where
         path: path.to_path_buf(),
         source,
     })?;
+    frankensearch_core::exp::count_sync();
     observe(PublishCheckpoint::TempSynced, path)
 }
 
@@ -17591,6 +17603,7 @@ fn ensure_atomic_publish_supported(directory: &Path) -> Result<(), KeeperError> 
 fn sync_directory(directory: &Path) -> Result<(), KeeperError> {
     File::open(directory)
         .and_then(|file| file.sync_all())
+        .inspect(|()| frankensearch_core::exp::count_sync())
         .map_err(|source| KeeperError::Io {
             operation: "fsync directory",
             path: directory.to_path_buf(),

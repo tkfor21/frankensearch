@@ -705,7 +705,10 @@ impl GenerationBuild {
         // No cancellation point follows the linearization point. An observed
         // cancel cannot turn an already visible commit into a claimed abort.
         match File::open(&self.store.root).and_then(|directory| directory.sync_all()) {
-            Ok(()) => Ok(GenerationPublication::Durable(generation)),
+            Ok(()) => {
+                frankensearch_core::exp::count_sync();
+                Ok(GenerationPublication::Durable(generation))
+            }
             Err(source) => {
                 Ok(GenerationPublication::VisibleButDurabilityUncertain { generation, source })
             }
@@ -751,6 +754,7 @@ impl GenerationBuild {
             let _stage = frankensearch_core::exp::stage("seal_flush");
             sync_tree(cx, &self.path, 0)?;
             File::open(self.store.root.join(GENERATIONS))?.sync_all()?;
+            frankensearch_core::exp::count_sync();
         }
         // Detect modifications during validation/sealing before any selection
         // change. Published readers also recheck this inventory on admission.
@@ -1613,6 +1617,8 @@ fn hash_file(cx: &Cx, path: &Path) -> SearchResult<(u64, String)> {
             .ok_or_else(|| invalid(path, "artifact length overflow"))?;
         hasher.update(&buffer[..count]);
     }
+    frankensearch_core::exp::count_file();
+    frankensearch_core::exp::count_read(total);
     let sha256: [u8; 32] = hasher.finalize().into();
     #[cfg(unix)]
     if total == stamp.bytes() && digest_memo::Stamp::of(&file.metadata()?) == stamp {
@@ -1747,6 +1753,7 @@ fn sync_tree(cx: &Cx, root: &Path, depth: usize) -> SearchResult<()> {
             sync_tree(cx, &path, depth + 1)?;
         } else if metadata.is_file() {
             open_regular(&path)?.sync_all()?;
+            frankensearch_core::exp::count_sync();
         } else {
             return Err(invalid(
                 &path,
@@ -1755,6 +1762,7 @@ fn sync_tree(cx: &Cx, root: &Path, depth: usize) -> SearchResult<()> {
         }
     }
     File::open(root)?.sync_all()?;
+    frankensearch_core::exp::count_sync();
     Ok(())
 }
 
@@ -2003,12 +2011,15 @@ fn stage_activation_pointer(
                 ));
             }
             open_regular(&path)?.sync_all()?;
+            frankensearch_core::exp::count_sync();
         }
         Err(error) => return Err(error),
     }
     File::open(&directory)?.sync_all()?;
+    frankensearch_core::exp::count_sync();
     // The directory itself may have been created by this first activation.
     File::open(root)?.sync_all()?;
+    frankensearch_core::exp::count_sync();
     checkpoint(cx)?;
     Ok(format!("{HISTORY_POINTER_MAGIC}\n{id}\n{manifest_sha256}\n{sha256}\n").into_bytes())
 }
@@ -2107,6 +2118,7 @@ fn write_new_synced(path: &Path, bytes: &[u8]) -> SearchResult<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    frankensearch_core::exp::count_sync();
     Ok(())
 }
 
