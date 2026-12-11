@@ -1584,6 +1584,7 @@ fn copy_tree(
         }
     }
     File::open(destination)?.sync_all()?;
+    frankensearch_core::exp::count_sync();
     Ok(())
 }
 
@@ -1626,12 +1627,15 @@ fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> Se
         output.write_all(&buffer[..count])?;
         digest.update(&buffer[..count]);
     }
+    frankensearch_core::exp::count_read(copied);
+    frankensearch_core::exp::count_write(copied);
     if copied != expected || input.metadata()?.len() != expected {
         return Err(reuse_error(
             "predecessor artifact changed length during copying",
         ));
     }
     output.sync_all()?;
+    frankensearch_core::exp::count_sync();
     let mut verification = open_regular(target)?;
     let mut copied_digest = Sha256::new();
     loop {
@@ -1640,6 +1644,7 @@ fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> Se
         if count == 0 {
             break;
         }
+        frankensearch_core::exp::count_read(count as u64);
         copied_digest.update(&buffer[..count]);
     }
     let sha256: [u8; 32] = digest.finalize().into();

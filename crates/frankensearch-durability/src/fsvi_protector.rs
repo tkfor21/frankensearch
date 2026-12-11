@@ -123,6 +123,7 @@ fn publish_repaired_main(
     }
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
+    frankensearch_core::exp::count_sync();
     let (successor, mut staged) = staged.into_parts();
     // Hold the selected successor through the directory barrier. A writer
     // opening it cannot append a WAL to an unconfirmed generation.
@@ -139,6 +140,8 @@ fn publish_repaired_main(
     }
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
+    #[cfg(unix)]
+    frankensearch_core::exp::count_sync();
     Ok(())
 }
 
