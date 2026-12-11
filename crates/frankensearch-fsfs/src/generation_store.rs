@@ -677,6 +677,7 @@ impl GenerationBuild {
             self.allow_inherited_files,
         )?;
         let temporary = self.store.root.join(format!(".FSFS-CURRENT-{}", self.id));
+        let _stage = frankensearch_core::exp::stage("pointer_switch");
         write_new_synced(&temporary, &pointer)?;
         precommit(cx)?;
         checkpoint(cx)?;
@@ -723,7 +724,10 @@ impl GenerationBuild {
         reject_published_write(&self.path)?;
         validate(cx, &self.path)?;
         checkpoint(cx)?;
-        let files = inventory(cx, &self.path, false)?;
+        let files = {
+            let _stage = frankensearch_core::exp::stage("seal_hash");
+            inventory(cx, &self.path, false)?
+        };
         if files.is_empty() {
             return Err(invalid(&self.path, "cannot publish an empty bundle"));
         }
@@ -743,12 +747,18 @@ impl GenerationBuild {
         }
         let manifest_sha256 = digest(&bytes);
         write_new_synced(&self.path.join(COMPLETE_GENERATION_MANIFEST), &bytes)?;
-        sync_tree(cx, &self.path, 0)?;
-        File::open(self.store.root.join(GENERATIONS))?.sync_all()?;
+        {
+            let _stage = frankensearch_core::exp::stage("seal_flush");
+            sync_tree(cx, &self.path, 0)?;
+            File::open(self.store.root.join(GENERATIONS))?.sync_all()?;
+        }
         // Detect modifications during validation/sealing before any selection
         // change. Published readers also recheck this inventory on admission.
-        if inventory(cx, &self.path, true)? != manifest.files {
-            return Err(invalid(&self.path, "bundle changed while being sealed"));
+        {
+            let _stage = frankensearch_core::exp::stage("seal_hash");
+            if inventory(cx, &self.path, true)? != manifest.files {
+                return Err(invalid(&self.path, "bundle changed while being sealed"));
+            }
         }
         Ok(manifest_sha256)
     }

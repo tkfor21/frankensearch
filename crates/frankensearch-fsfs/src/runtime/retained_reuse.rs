@@ -1246,6 +1246,7 @@ pub(super) fn copy_selected_generation(
     store: &CompleteGenerationStore,
     destination: &Path,
 ) -> SearchResult<PublishedGeneration> {
+    let _stage = frankensearch_core::exp::stage("copy_candidate");
     retained_search_checkpoint(cx)?;
     let predecessor = store.active(cx)?.ok_or_else(|| {
         reuse_error("no complete generation has been published; index the store first")
