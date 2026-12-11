@@ -146,7 +146,12 @@ fn main() {
     let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut error_context = ProcessErrorContext::from_args(&args, stdout_is_tty);
 
-    if let Err(error) = run(args, &mut error_context) {
+    let total_stage = frankensearch_core::exp::stage("total");
+    let result = run(args, &mut error_context);
+    // A guard still alive at write time is not reported.
+    drop(total_stage);
+    write_stage_timing_report(&error_context.command);
+    if let Err(error) = result {
         let mut stdout = std::io::stdout().lock();
         let mut stderr = std::io::stderr().lock();
         let code = report_process_error(
@@ -157,6 +162,16 @@ fn main() {
             iso_timestamp_now(),
         );
         std::process::exit(code);
+    }
+}
+
+/// Append this process's stage timings when `FSFS_EXP_STAGE_TIMING` is set.
+/// A report that cannot be written never changes the command's output or exit.
+fn write_stage_timing_report(operation: &str) {
+    if frankensearch_core::exp::timing_enabled()
+        && let Err(error) = frankensearch_core::exp::write_report(operation)
+    {
+        tracing::warn!(error = %error, "fsfs could not write the stage timing report");
     }
 }
 

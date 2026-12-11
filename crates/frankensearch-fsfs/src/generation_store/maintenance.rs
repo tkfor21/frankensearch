@@ -266,6 +266,7 @@ impl CompleteGenerationStore {
         manifest_sha256: &str,
         root_directory: Option<&File>,
     ) -> SearchResult<PublishedGeneration> {
+        let _stage = frankensearch_core::exp::stage("admit_hash");
         checkpoint(cx)?;
         self.require_profile_admissible()?;
         // Bound untrusted strings before constructing either a path or pointer.

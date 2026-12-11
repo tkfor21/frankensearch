@@ -1122,7 +1122,10 @@ impl CachedFastProducer {
             self.registration.id(),
             self.registration.dimension() as usize,
         )?;
-        FsfsRuntime::validate_vector_producer_identity(index, &self.identity)?;
+        {
+            let _stage = frankensearch_core::exp::stage("identity_check");
+            FsfsRuntime::validate_vector_producer_identity(index, &self.identity)?;
+        }
         // Keep checking after callbacks without hashing the same unchanged
         // matrix at every boundary when no disk receipt exists. This sealed
         // proof binds the exact admitted manifest and file identities; changed
@@ -3376,6 +3379,7 @@ const FSFS_VECTOR_GENERATION_FILES: [(&str, &str); 2] = [
 /// Every writer handle on the file must be dropped first: the protector takes
 /// the reader side of the FSVI map lock.
 fn protect_vector_generations(index_root: &Path, reason: &str) -> Vec<String> {
+    let _stage = frankensearch_core::exp::stage("sidecar_encode");
     let mut reason_codes = Vec::new();
     let protector = match fsfs_fsvi_protector() {
         Ok(protector) => protector,
@@ -18907,6 +18911,7 @@ impl FsfsRuntime {
         target_root: Option<&Path>,
         prefix: bool,
     ) -> SearchResult<BTreeSet<String>> {
+        let _stage = frankensearch_core::exp::stage("quill_target_select");
         let mut candidates = selectors.iter().cloned().collect::<BTreeSet<_>>();
         candidates.extend(selectors.iter().filter_map(|selector| {
             normalize_delete_id_for_index(selector, target_root, prefix).ok()
@@ -25064,6 +25069,7 @@ impl FsfsRuntime {
         index: &VectorIndex,
         embedder: &dyn Embedder,
     ) -> SearchResult<()> {
+        let _stage = frankensearch_core::exp::stage("identity_check");
         Self::validate_vector_producer_identity(index, embedder.identity()?)
     }
 
@@ -25657,6 +25663,7 @@ impl FsfsRuntime {
 
     #[cfg_attr(test, allow(clippy::unnecessary_wraps, clippy::unused_self))]
     fn resolve_fast_embedder(&self) -> SearchResult<Arc<dyn Embedder>> {
+        let _stage = frankensearch_core::exp::stage("model_load_fast");
         self.validate_registered_local_model_intent()?;
         #[cfg(feature = "embedded-models")]
         self.prepare_bundled_semantic_models_for_execution()?;
@@ -25810,6 +25817,7 @@ impl FsfsRuntime {
         )
     )]
     fn resolve_quality_embedder(&self) -> SearchResult<Option<Arc<dyn Embedder>>> {
+        let _stage = frankensearch_core::exp::stage("model_load_quality");
         if self.quality_work_deferred() {
             return Ok(None);
         }
@@ -26591,7 +26599,10 @@ impl FsfsRuntime {
             );
             return Ok(false);
         };
-        let index = QuillIndex::create(cx, &lexical_path, Self::one_shot_lexical_config()).await?;
+        let index = {
+            let _stage = frankensearch_core::exp::stage("quill_open");
+            QuillIndex::create(cx, &lexical_path, Self::one_shot_lexical_config()).await?
+        };
         Self::publish_one_shot_lexical_mutations(cx, &index, mutations, reclaim_unpublished)
             .await?;
         Ok(true)
@@ -26625,7 +26636,11 @@ impl FsfsRuntime {
         let stats = {
             let backend = QuillLexicalBackend::new(index);
             let mut pipeline = LexicalPipeline::new(backend);
-            let stats = pipeline.apply_incremental(mutations)?;
+            let stats = {
+                let _stage = frankensearch_core::exp::stage("quill_write");
+                pipeline.apply_incremental(mutations)?
+            };
+            let _stage = frankensearch_core::exp::stage("quill_publish");
             let flush_result = if reclaim_unpublished {
                 pipeline.backend_mut().flush_unpublished(cx).await
             } else {
@@ -26655,11 +26670,14 @@ impl FsfsRuntime {
         };
         // Seal any staged rows or mixed visible mutations and finish the bulk
         // session before the candidate can be selected by an outside reader.
-        let published_generation = index
-            .finish_bulk_load(cx)
-            .await?
-            .segment_stats()?
-            .published_generation;
+        let published_generation = {
+            let _stage = frankensearch_core::exp::stage("quill_publish");
+            index
+                .finish_bulk_load(cx)
+                .await?
+                .segment_stats()?
+                .published_generation
+        };
         info!(
             mutations = mutations.len(),
             ?stats,
