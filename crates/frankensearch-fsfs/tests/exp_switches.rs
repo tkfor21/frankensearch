@@ -803,3 +803,131 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
         "tamper with restored mtime exit codes"
     );
 }
+
+/// Every timing line of one stage.
+fn stage_lines(timing: &Path, stage: &str) -> Vec<Value> {
+    fs::read_to_string(timing)
+        .expect("timing report")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("one JSON object per line"))
+        .filter(|line| line["stage"] == stage)
+        .collect()
+}
+
+/// The generation a mutation published.
+fn generation_of(value: &Value) -> PathBuf {
+    PathBuf::from(
+        value["data"]["generation_path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("generation_path: {value}")),
+    )
+}
+
+impl Fixture {
+    /// File names of the hits for `sharedtoken`, from a process with the
+    /// given switches.
+    fn hit_names(&self, switches: &[&str]) -> Vec<String> {
+        let mut child = self.command("search", &["sharedtoken", "--no-daemon"]);
+        for switch in switches {
+            child.env(switch, "1");
+        }
+        let value = json_output(&execute(&mut child));
+        let mut names: Vec<String> = value["data"]["hits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("hits: {value}"))
+            .iter()
+            .map(|hit| {
+                let path = hit["path"].as_str().unwrap_or_default();
+                path.rsplit('/').next().unwrap_or(path).to_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+#[test]
+#[ignore = "requires FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR with a verified Potion cache"]
+fn f1_generation_matches_switch_off() {
+    let fixture = Fixture::semantic_store();
+    let folder = fixture.directory.path().to_path_buf();
+    let base = folder.join("base");
+    copy_dir(&fixture.store, &base);
+    fs::rename(&fixture.store, folder.join("indexed")).expect("set the indexed store aside");
+    let cases: [(&str, &[&str], &[u8]); 2] = [
+        ("delete", &["alpha.md"], b""),
+        (
+            "append-batch",
+            &[],
+            b"{\"id\":\"delta.md\",\"text\":\"sharedtoken delta document\"}\n",
+        ),
+    ];
+    let variants: [(&str, &[&str]); 3] = [
+        ("off", &[]),
+        ("f1", &["FSFS_EXP_F1"]),
+        (
+            "f1+c1a+c1b",
+            &["FSFS_EXP_F1", "FSFS_EXP_C1A", "FSFS_EXP_C1B"],
+        ),
+    ];
+    for (command, args, input) in cases {
+        let mut runs = Vec::new();
+        for (label, switches) in variants {
+            copy_dir(&base, &fixture.store);
+            let timing = folder.join(format!("timing-f1-{command}-{label}.jsonl"));
+            let mut child = fixture.command(command, args);
+            for switch in switches {
+                child.env(switch, "1");
+            }
+            let output = execute_with_input(child.env(TIMING_ENV, &timing), input);
+            let generation = generation_of(&json_output(&output));
+            let files = digests(&generation);
+            let hits = fixture.search_hits();
+            for stage in ["copy_candidate", "seal_hash", "admit_hash"] {
+                for line in stage_lines(&timing, stage) {
+                    eprintln!("f1 {command} {label} {line}");
+                }
+            }
+            if !switches.is_empty() {
+                // Round trip with F1 still on for the reader, then with nothing set.
+                let names = fixture.hit_names(switches);
+                assert!(!names.is_empty(), "{command} {label}");
+                let again = execute(&mut fixture.command("delete", &["beta.md"]));
+                assert_eq!(
+                    json_output(&again)["data"]["deleted"],
+                    1,
+                    "{command} {label}"
+                );
+                let after = fixture.search_hits();
+                assert!(!after.is_empty(), "{command} {label}");
+                assert!(
+                    after.iter().all(|(path, _)| !path.ends_with("beta.md")),
+                    "{command} {label}: {after:?}"
+                );
+            }
+            fs::rename(&fixture.store, folder.join(format!("f1-{command}-{label}")))
+                .expect("set the mutated store aside");
+            let mut output = normalized(&output.stdout, &folder);
+            if let Some(data) = output["data"].as_object_mut() {
+                data.retain(|key, _| !key.ends_with("_elapsed_ms"));
+            }
+            runs.push((label, output, files, hits));
+        }
+        let (_, off_output, off_files, off_hits) = &runs[0];
+        for (label, output, files, hits) in &runs[1..] {
+            assert_eq!(output, off_output, "{command} {label}: output");
+            assert_eq!(hits, off_hits, "{command} {label}: search results");
+            assert_eq!(
+                files.keys().collect::<Vec<_>>(),
+                off_files.keys().collect::<Vec<_>>(),
+                "{command} {label}: file names"
+            );
+            for (name, digest) in files {
+                assert!(
+                    off_files[name] == *digest || RUN_SPECIFIC.contains(&name.as_str()),
+                    "{command} {label}: {name} differs from the switch-off generation"
+                );
+            }
+        }
+    }
+}

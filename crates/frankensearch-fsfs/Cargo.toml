@@ -108,6 +108,9 @@ ftui-extras = { workspace = true, features = ["markdown"] }
 # test-internals does not unify into the shipping fsfs graph.
 asupersync = { workspace = true }
 ahash = { workspace = true }
+# Experiment F1: CPU-only parallel file hashing.
+# Already resolved in the workspace lock (index, quill and other crates use it).
+rayon = { workspace = true }
 # compact_str: SSO short-string type (inline <=24 bytes, zero heap alloc) for
 # lexical token text — the per-token to_ascii_lowercase heap alloc dominated
 # tokenize_lexical emission. Already resolved in the workspace lock (fusion dep).
