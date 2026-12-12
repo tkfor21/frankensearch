@@ -1321,8 +1321,16 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        if retained_reuse::copy_selected_generation(cx, &candidate, &store, build.path())?
-            != predecessor
+        let rewritten = retained_reuse::rewritten_by_mutation(frankensearch_core::exp::enabled(
+            frankensearch_core::exp::Switch::C1b,
+        ));
+        if retained_reuse::copy_selected_generation_except(
+            cx,
+            &candidate,
+            &store,
+            build.path(),
+            &rewritten,
+        )? != predecessor
         {
             return Err(complete_cli::complete_cli_error(
                 "delete_selection",
@@ -1414,6 +1422,13 @@ impl FsfsRuntime {
                 sentinel.reason_codes.push(reason);
             }
         }
+        retained_reuse::restore_unrewritten_sidecars(
+            cx,
+            &store,
+            &predecessor,
+            build.path(),
+            &rewritten,
+        )?;
         candidate.write_index_sentinel(build.path(), &sentinel)?;
         candidate_lease.fence("complete-generation delete candidate complete")?;
         // Drop clears the lease's owner record. It must precede sealing so no
@@ -1496,8 +1511,16 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        let predecessor =
-            retained_reuse::copy_selected_generation(cx, &candidate, &store, build.path())?;
+        let rewritten = retained_reuse::rewritten_by_mutation(frankensearch_core::exp::enabled(
+            frankensearch_core::exp::Switch::C1b,
+        ));
+        let predecessor = retained_reuse::copy_selected_generation_except(
+            cx,
+            &candidate,
+            &store,
+            build.path(),
+            &rewritten,
+        )?;
         if predecessor != active {
             return Err(complete_cli::complete_cli_error(
                 "compact_selection",
@@ -1551,6 +1574,13 @@ impl FsfsRuntime {
                 sentinel.reason_codes.push(reason);
             }
         }
+        retained_reuse::restore_unrewritten_sidecars(
+            cx,
+            &store,
+            &predecessor,
+            build.path(),
+            &rewritten,
+        )?;
         candidate.write_index_sentinel(build.path(), &sentinel)?;
         candidate_lease.fence("complete-generation compact candidate complete")?;
         drop(candidate_lease);

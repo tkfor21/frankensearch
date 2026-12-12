@@ -7,6 +7,7 @@
 //! mutation with nothing set.
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -17,17 +18,35 @@ use serde_json::Value;
 
 const TIMING_ENV: &str = "FSFS_EXP_STAGE_TIMING";
 
+const MODEL_DIR_ENV: &str = "FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR";
+
 struct Fixture {
     directory: tempfile::TempDir,
     source: PathBuf,
     store: PathBuf,
     config: PathBuf,
     executable: PathBuf,
+    semantic: bool,
 }
 
 impl Fixture {
     /// A published lexical-only complete-generation store of three documents.
     fn lexical_store() -> Self {
+        Self::store(None)
+    }
+
+    /// A published semantic (fast-tier) complete-generation store of three
+    /// documents, built from the verified model cache named by
+    /// `FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR`.
+    fn semantic_store() -> Self {
+        let models = PathBuf::from(
+            std::env::var_os(MODEL_DIR_ENV)
+                .expect("provide the verified semantic model-cache root"),
+        );
+        Self::store(Some(&fs::canonicalize(models).expect("model-cache root")))
+    }
+
+    fn store(model_dir: Option<&Path>) -> Self {
         let directory = tempfile::tempdir().expect("fixture");
         let source = directory.path().join("source");
         let store = directory.path().join("store");
@@ -47,6 +66,9 @@ impl Fixture {
         settings.search.fast_only = true;
         settings.search.rerank = false;
         "{index_dir}/catalog.sqlite".clone_into(&mut settings.storage.db_path);
+        if let Some(path) = model_dir {
+            settings.indexing.model_dir = path.display().to_string();
+        }
         fs::write(&config, settings.to_toml().expect("TOML")).expect("fixture config");
         let fixture = Self {
             directory,
@@ -54,16 +76,18 @@ impl Fixture {
             store,
             config,
             executable: PathBuf::from(env!("CARGO_BIN_EXE_fsfs")),
+            semantic: model_dir.is_some(),
         };
-        let indexed = json_output(
-            &execute(
-                fixture
-                    .command("index", &[])
-                    .env("FSFS_COMPLETE_GENERATIONS", "1")
-                    .arg("--no-watch-mode"),
-            ),
-        );
+        let indexed = json_output(&execute(
+            fixture
+                .command("index", &[])
+                .env("FSFS_COMPLETE_GENERATIONS", "1")
+                .arg("--no-watch-mode"),
+        ));
         assert_eq!(indexed["data"]["indexed_files"], 3, "{indexed}");
+        if fixture.semantic {
+            assert_eq!(indexed["data"]["publication"], "durable", "{indexed}");
+        }
         fixture
     }
 
@@ -90,7 +114,13 @@ impl Fixture {
             .arg(&self.config)
             .arg("--index-dir")
             .arg(&self.store)
-            .args(["--format", "json", "--quiet"])
+            .args(["--format", "json", "--quiet"]);
+        if self.semantic {
+            // As in `exp_stage_timing`: the semantic store reads its models
+            // from the configured cache, so the profile is not isolated.
+            return child;
+        }
+        child
             .env("HOME", &home)
             .env_remove("GIT_CONFIG_GLOBAL")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -135,9 +165,13 @@ impl Fixture {
 }
 
 fn execute(command: &mut Command) -> Output {
+    execute_with_input(command, b"")
+}
+
+fn execute_with_input(command: &mut Command, input: &[u8]) -> Output {
     let capture = tempfile::tempdir().expect("capture");
     let stdin_path = capture.path().join("stdin");
-    fs::write(&stdin_path, b"").expect("request input");
+    fs::write(&stdin_path, input).expect("request input");
     let stdout_path = capture.path().join("stdout");
     let stderr_path = capture.path().join("stderr");
     let mut child = command
@@ -239,4 +273,209 @@ fn c1a_delete_matches_switch_off_and_round_trips_without_the_switch() {
     let again = execute(&mut cloned.command("delete", &["beta.md"]));
     assert_eq!(json_output(&again)["data"]["deleted"], 1);
     assert_eq!(cloned.search_paths(), vec!["gamma.md".to_owned()]);
+}
+
+/// Copy a store folder, keeping its relative layout and symbolic links.
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir(to).expect("copy folder");
+    for entry in fs::read_dir(from).expect("read folder") {
+        let entry = entry.expect("entry");
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type().expect("file type");
+        if kind.is_dir() {
+            copy_dir(&source, &target);
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&source).expect("link"), &target)
+                .expect("copy link");
+        } else if kind.is_file() {
+            fs::copy(&source, &target).expect("copy file");
+        } else {
+            panic!("unexpected store entry {}", source.display()); // ubs:ignore — test fixture.
+        }
+    }
+}
+
+/// Generation-relative path to SHA-256 of every regular file under `root`.
+fn digests(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    fn walk(root: &Path, folder: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(folder).expect("read generation") {
+            let path = entry.expect("entry").path();
+            let kind = fs::symlink_metadata(&path).expect("metadata").file_type();
+            if kind.is_dir() {
+                walk(root, &path, out);
+            } else {
+                assert!(kind.is_file(), "non-regular {}", path.display());
+                let relative = path.strip_prefix(root).expect("relative");
+                let digest = Sha256::digest(fs::read(&path).expect("read file"));
+                out.insert(relative.display().to_string(), digest.to_vec());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// The single `copy_candidate` timing line of one command.
+fn copy_line(timing: &Path) -> Value {
+    let lines: Vec<Value> = fs::read_to_string(timing)
+        .expect("timing report")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("one JSON object per line"))
+        .filter(|line| line["stage"] == "copy_candidate")
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    lines.into_iter().next().expect("one line")
+}
+
+impl Fixture {
+    /// Every hit for `sharedtoken` as (path, score), in ranked order.
+    fn search_hits(&self) -> Vec<(String, String)> {
+        let value = json_output(&execute(
+            &mut self.command("search", &["sharedtoken", "--no-daemon"]),
+        ));
+        value["data"]["hits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("hits: {value}"))
+            .iter()
+            .map(|hit| {
+                (
+                    hit["path"].as_str().unwrap_or_default().to_owned(),
+                    hit["score"].to_string(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Files whose bytes embed something run-specific, compared by name only. A
+/// second switch-off run of the same mutation is printed beside them as
+/// evidence (Quill's manifests carry a time in seconds, so two quick runs can
+/// agree on them by chance).
+const RUN_SPECIFIC: &[&str] = &[
+    // The seal inventory: the generation id and the digests of the files below.
+    "FSFS-BUNDLE.json",
+    // Reuse receipt and sentinel: the generation path and the command's time.
+    "FSFS-REUSE.json",
+    "index_sentinel.json",
+    // Quill's manifest and its predecessor copy: a commit time.
+    "lexical/quill-v1/MANIFEST",
+    "lexical/quill-v1/MANIFEST.prev",
+    // An append's document revision is the wall-clock time in milliseconds.
+    "lexical/index_manifest.json",
+    "vector/index_manifest.json",
+];
+
+#[test]
+#[ignore = "requires FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR with a verified Potion cache"]
+fn c1b_generation_matches_switch_off() {
+    let fixture = Fixture::semantic_store();
+    let folder = fixture.directory.path().to_path_buf();
+    // Every run starts from a copy of this store at the same absolute path.
+    let base = folder.join("base");
+    copy_dir(&fixture.store, &base);
+    fs::rename(&fixture.store, folder.join("indexed")).expect("set the indexed store aside");
+    let cases: [(&str, &[&str], &[u8]); 3] = [
+        ("delete", &["alpha.md"], b""),
+        (
+            "append-batch",
+            &[],
+            b"{\"id\":\"delta.md\",\"text\":\"sharedtoken delta document\"}\n",
+        ),
+        ("compact", &[], b""),
+    ];
+    let variants: [(&str, &[&str]); 4] = [
+        ("off", &[]),
+        ("off-again", &[]),
+        ("c1b", &["FSFS_EXP_C1B"]),
+        ("c1a+c1b", &["FSFS_EXP_C1A", "FSFS_EXP_C1B"]),
+    ];
+    for (command, args, input) in cases {
+        let mut runs = Vec::new();
+        for (label, switches) in variants {
+            copy_dir(&base, &fixture.store);
+            let timing = folder.join(format!("timing-{command}-{label}.jsonl"));
+            let mut child = fixture.command(command, args);
+            for switch in switches {
+                child.env(switch, "1");
+            }
+            let output = execute_with_input(child.env(TIMING_ENV, &timing), input);
+            let value = json_output(&output);
+            let generation = PathBuf::from(
+                value["data"]["generation_path"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("generation_path: {value}")),
+            );
+            let files = digests(&generation);
+            let hits = fixture.search_hits();
+            let copied = copy_line(&timing);
+            eprintln!("{command} {label} copy_candidate: {copied}");
+            if !switches.is_empty() {
+                // Round trip with nothing set: mutate, then search.
+                let again = execute(&mut fixture.command("delete", &["beta.md"]));
+                assert_eq!(
+                    json_output(&again)["data"]["deleted"],
+                    1,
+                    "{command} {label}"
+                );
+                let after = fixture.search_hits();
+                assert!(!after.is_empty(), "{command} {label}");
+                assert!(
+                    after.iter().all(|(path, _)| !path.ends_with("beta.md")),
+                    "{command} {label}: {after:?}"
+                );
+            }
+            fs::rename(&fixture.store, folder.join(format!("{command}-{label}")))
+                .expect("set the mutated store aside");
+            let mut output = normalized(&output.stdout, &folder);
+            // Compaction reports its wall-clock durations.
+            if let Some(data) = output["data"].as_object_mut() {
+                data.retain(|key, _| !key.ends_with("_elapsed_ms"));
+            }
+            runs.push((label, output, files, hits, copied));
+        }
+        let (_, off_output, off_files, off_hits, off_copied) = &runs[0];
+        // The files C1b leaves out or clones are compared by digest.
+        for name in ["vector/index.fsvi", "vector/index.fsvi.fec"] {
+            assert!(off_files.contains_key(name), "{command}: {name} absent");
+            assert!(!RUN_SPECIFIC.contains(&name), "{name}");
+        }
+        for (label, output, files, hits, copied) in &runs[1..] {
+            assert_eq!(output, off_output, "{command} {label}: output");
+            assert_eq!(hits, off_hits, "{command} {label}: search results");
+            assert_eq!(
+                files.keys().collect::<Vec<_>>(),
+                off_files.keys().collect::<Vec<_>>(),
+                "{command} {label}: file names"
+            );
+            let differing: Vec<&String> = files
+                .iter()
+                .filter(|(name, digest)| off_files[*name] != **digest)
+                .map(|(name, _)| name)
+                .collect();
+            eprintln!("{command} {label} run-specific files: {differing:?}");
+            for name in &differing {
+                assert!(
+                    RUN_SPECIFIC.contains(&name.as_str()),
+                    "{command} {label}: {name} differs from the switch-off generation"
+                );
+            }
+            if *label == "off-again" {
+                continue;
+            }
+            assert_eq!(
+                copied["switches"].as_array().map(Vec::len),
+                Some(switches_len(label))
+            );
+            assert!(
+                copied["write_bytes"].as_u64() < off_copied["write_bytes"].as_u64(),
+                "{command} {label}: the copy wrote no less: {copied} vs {off_copied}"
+            );
+        }
+    }
+}
+
+fn switches_len(label: &str) -> usize {
+    label.split('+').count()
 }
