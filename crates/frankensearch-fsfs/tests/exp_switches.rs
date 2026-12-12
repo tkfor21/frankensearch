@@ -931,3 +931,114 @@ fn f1_generation_matches_switch_off() {
         }
     }
 }
+
+impl Fixture {
+    /// Every hit for `query` as (path, score), in ranked order, from a process
+    /// with the given switches.
+    fn ranked_hits(&self, query: &str, switches: &[&str]) -> Vec<(String, String)> {
+        let mut child = self.command("search", &[query, "--no-daemon", "--limit", "50"]);
+        for switch in switches {
+            child.env(switch, "1");
+        }
+        let value = json_output(&execute(&mut child));
+        value["data"]["hits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("hits: {value}"))
+            .iter()
+            .map(|hit| {
+                (
+                    hit["path"].as_str().unwrap_or_default().to_owned(),
+                    hit["score"].to_string(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Run a delete and an append on copies of one semantic store, once with
+/// nothing set and once with `switches`; require identical output, generation
+/// bytes (except `RUN_SPECIFIC`) and ranked hits (switch-on and switch-off
+/// readers), then a switch-off delete and search on the switch-on store.
+fn mutations_match_switch_off(fixture: &Fixture, tag: &str, switches: &[&str]) {
+    let folder = fixture.directory.path().to_path_buf();
+    let base = folder.join(format!("{tag}-base"));
+    copy_dir(&fixture.store, &base);
+    fs::rename(&fixture.store, folder.join(format!("{tag}-indexed")))
+        .expect("set the indexed store aside");
+    let cases: [(&str, &[&str], &[u8]); 2] = [
+        ("delete", &["alpha.md"], b""),
+        (
+            "append-batch",
+            &[],
+            b"{\"id\":\"delta.md\",\"text\":\"sharedtoken delta document\"}\n",
+        ),
+    ];
+    for (command, args, input) in cases {
+        let mut runs = Vec::new();
+        for (label, on) in [("off", &[][..]), (tag, switches)] {
+            copy_dir(&base, &fixture.store);
+            let mut child = fixture.command(command, args);
+            for switch in on {
+                child.env(switch, "1");
+            }
+            let output = execute_with_input(&mut child, input);
+            let generation = generation_of(&json_output(&output));
+            let files = digests(&generation);
+            let hits = fixture.ranked_hits("sharedtoken", &[]);
+            let on_hits = fixture.ranked_hits("sharedtoken delta", on);
+            assert!(!hits.is_empty(), "{command} {label}");
+            if !on.is_empty() {
+                let again = execute(&mut fixture.command("delete", &["beta.md"]));
+                assert_eq!(
+                    json_output(&again)["data"]["deleted"],
+                    1,
+                    "{command} {label}"
+                );
+                let after = fixture.ranked_hits("sharedtoken", &[]);
+                assert!(!after.is_empty(), "{command} {label}");
+                assert!(
+                    after.iter().all(|(path, _)| !path.ends_with("beta.md")),
+                    "{command} {label}: {after:?}"
+                );
+            }
+            fs::rename(
+                &fixture.store,
+                folder.join(format!("{tag}-{command}-{label}")),
+            )
+            .expect("set the mutated store aside");
+            let mut output = normalized(&output.stdout, &folder);
+            if let Some(data) = output["data"].as_object_mut() {
+                data.retain(|key, _| !key.ends_with("_elapsed_ms"));
+            }
+            runs.push((output, files, hits, on_hits));
+        }
+        let (off_output, off_files, off_hits, off_query) = &runs[0];
+        let (output, files, hits, on_query) = &runs[1];
+        assert_eq!(output, off_output, "{command} {tag}: output");
+        assert_eq!(hits, off_hits, "{command} {tag}: search results");
+        assert_eq!(
+            on_query, off_query,
+            "{command} {tag}: switch-on reader results"
+        );
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            off_files.keys().collect::<Vec<_>>(),
+            "{command} {tag}: file names"
+        );
+        for (name, digest) in files {
+            assert!(
+                off_files[name] == *digest || RUN_SPECIFIC.contains(&name.as_str()),
+                "{command} {tag}: {name} differs from the switch-off generation"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR with a verified Potion cache"]
+fn b3a_mapped_matrix_matches_switch_off() {
+    let fixture = Fixture::semantic_store();
+    // The mapped matrix embeds the appended document and the query; the
+    // vector tier bytes and the ranked hits must equal the switch-off run's.
+    mutations_match_switch_off(&fixture, "b3a", &["FSFS_EXP_B3A"]);
+}
