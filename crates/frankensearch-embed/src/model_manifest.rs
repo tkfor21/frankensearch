@@ -1654,6 +1654,8 @@ fn verify_no_extra_artifacts(
             let relative = relative.to_string_lossy().replace('\\', "/");
             if relative == ".verified"
                 || relative == ".tokenizer.unigram-trie.v1"
+                // Experiment B3b's compiled tokenizer cache, like the trie cache.
+                || relative == ".tokenizer.compiled.v1"
                 || expected_paths.contains(relative.as_str())
             {
                 continue;

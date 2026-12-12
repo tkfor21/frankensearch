@@ -39,14 +39,22 @@ impl Fixture {
     /// documents, built from the verified model cache named by
     /// `FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR`.
     fn semantic_store() -> Self {
+        Self::store_with(Some(&Self::model_cache()), false)
+    }
+
+    fn model_cache() -> PathBuf {
         let models = PathBuf::from(
             std::env::var_os(MODEL_DIR_ENV)
                 .expect("provide the verified semantic model-cache root"),
         );
-        Self::store(Some(&fs::canonicalize(models).expect("model-cache root")))
+        fs::canonicalize(models).expect("model-cache root")
     }
 
     fn store(model_dir: Option<&Path>) -> Self {
+        Self::store_with(model_dir, false)
+    }
+
+    fn store_with(model_dir: Option<&Path>, quality: bool) -> Self {
         let directory = tempfile::tempdir().expect("fixture");
         let source = directory.path().join("source");
         let store = directory.path().join("store");
@@ -62,8 +70,10 @@ impl Fixture {
         let mut settings = FsfsConfig::default();
         settings.indexing.offline = true;
         settings.indexing.watch_mode = false;
-        settings.indexing.quality_model.clear();
-        settings.search.fast_only = true;
+        if !quality {
+            settings.indexing.quality_model.clear();
+        }
+        settings.search.fast_only = !quality;
         settings.search.rerank = false;
         "{index_dir}/catalog.sqlite".clone_into(&mut settings.storage.db_path);
         if let Some(path) = model_dir {
@@ -1032,6 +1042,76 @@ fn mutations_match_switch_off(fixture: &Fixture, tag: &str, switches: &[&str]) {
             );
         }
     }
+}
+
+/// A copy of the Potion model directory of the verified cache, under
+/// `folder`, so a switch that writes next to the model never touches the
+/// user's cache. Returns the copied model-cache root.
+fn copied_potion_cache(folder: &Path) -> PathBuf {
+    let root = folder.join("models");
+    let name = "potion-multilingual-128M";
+    fs::create_dir_all(&root).expect("model copy root");
+    copy_dir(&Fixture::model_cache().join(name), &root.join(name));
+    root
+}
+
+#[test]
+#[ignore = "requires FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR with a verified Potion cache"]
+fn b3b_compiled_tokenizer_matches_switch_off() {
+    let models = tempfile::tempdir().expect("model copy");
+    let root = copied_potion_cache(models.path());
+    let cache = root
+        .join("potion-multilingual-128M")
+        .join(".tokenizer.compiled.v1");
+    let fixture = Fixture::store_with(Some(&root), false);
+    assert!(
+        !cache.exists(),
+        "a switch-off index wrote the compiled cache"
+    );
+    mutations_match_switch_off(&fixture, "b3b", &["FSFS_EXP_B3B"]);
+    assert!(cache.is_file(), "B3b wrote no compiled cache");
+
+    // A damaged cache is refused, the tokenizer rebuilt, the cache rewritten.
+    // Each query is new to the store it runs on (stores keep a query cache),
+    // and the two stores are copies of the same indexed store.
+    for store in ["b3b-q-off", "b3b-q-on"] {
+        copy_dir(
+            &fixture.directory.path().join("b3b-base"),
+            &fixture.directory.path().join(store),
+        );
+    }
+    let search_on = |store: &str, query: &str, switches: &[&str]| {
+        let parked = fixture.directory.path().join(store);
+        fs::rename(&parked, &fixture.store).expect("put the store in place");
+        let hits = fixture.ranked_hits(query, switches);
+        fs::rename(&fixture.store, &parked).expect("park the store");
+        hits
+    };
+    let mut bytes = fs::read(&cache).expect("cache");
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x10;
+    fs::write(&cache, &bytes).expect("damage the cache");
+    for query in ["sharedtoken gamma", "gamma document"] {
+        let expected = search_on("b3b-q-off", query, &[]);
+        assert!(!expected.is_empty(), "{query}");
+        assert_eq!(
+            search_on("b3b-q-on", query, &["FSFS_EXP_B3B"]),
+            expected,
+            "{query}"
+        );
+        assert_ne!(
+            fs::read(&cache).expect("cache"),
+            bytes,
+            "the damaged cache was not rewritten"
+        );
+    }
+    // The real cache was never written.
+    assert!(
+        !Fixture::model_cache()
+            .join("potion-multilingual-128M")
+            .join(".tokenizer.compiled.v1")
+            .exists()
+    );
 }
 
 #[test]

@@ -65,8 +65,9 @@ const DEFAULT_HF_ID: &str = "minishlab/potion-multilingual-128M";
 mod compact_unigram;
 mod registered;
 use compact_unigram::{
-    CompactUnigramTokenizer, UNIGRAM_TRIE_SIDECAR_FILENAME, deserialize_unigram_tokenizer,
-    is_unigram_tokenizer,
+    COMPILED_TOKENIZER_FILENAME, CompactUnigramTokenizer, UNIGRAM_TRIE_SIDECAR_FILENAME,
+    deserialize_unigram_tokenizer, encode_compiled_tokenizer, is_unigram_tokenizer,
+    load_compiled_tokenizer, persist_compiled_tokenizer,
 };
 pub use registered::RegisteredModel2Vec;
 
@@ -82,14 +83,50 @@ enum Model2VecTokenizer {
 impl Model2VecTokenizer {
     fn from_file(path: &Path) -> tokenizers::Result<Self> {
         let content = std::fs::read_to_string(path)?;
+        Self::from_content(path, &content)
+    }
+
+    fn from_content(path: &Path, content: &str) -> tokenizers::Result<Self> {
         let sidecar_path = path
             .parent()
             .map(|dir| dir.join(UNIGRAM_TRIE_SIDECAR_FILENAME));
-        match deserialize_unigram_tokenizer(&content, sidecar_path.as_deref()) {
+        match deserialize_unigram_tokenizer(content, sidecar_path.as_deref()) {
             Ok(tokenizer) => Ok(Self::CompactUnigram(tokenizer)),
-            Err(err) if is_unigram_tokenizer(&content) => Err(err),
-            Err(_) => Ok(Self::Library(serde_json::from_str(&content)?)),
+            Err(err) if is_unigram_tokenizer(content) => Err(err),
+            Err(_) => Ok(Self::Library(serde_json::from_str(content)?)),
         }
+    }
+
+    /// [`Self::from_file`], or with `compiled` (experiment B3b) through the
+    /// compiled cache next to `path`: used when it was built from these exact
+    /// `tokenizer.json` bytes (SHA-256) and its checksum holds; otherwise the
+    /// ordinary build runs and, for a compact Unigram, refreshes the cache.
+    /// An unwritable directory only costs the refresh.
+    fn from_file_with(path: &Path, compiled: bool) -> tokenizers::Result<Self> {
+        if !compiled {
+            return Self::from_file(path);
+        }
+        let bytes = std::fs::read(path)?;
+        let source_sha256: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(&bytes).into()
+        };
+        let cache_path = path
+            .parent()
+            .map(|dir| dir.join(COMPILED_TOKENIZER_FILENAME));
+        if let Some(cache_path) = &cache_path
+            && let Some(tokenizer) = load_compiled_tokenizer(cache_path, &source_sha256)
+        {
+            return Ok(Self::CompactUnigram(tokenizer));
+        }
+        let content = String::from_utf8(bytes)?;
+        let tokenizer = Self::from_content(path, &content)?;
+        if let (Some(cache_path), Self::CompactUnigram(compact)) = (&cache_path, &tokenizer)
+            && let Some(encoded) = encode_compiled_tokenizer(&source_sha256, &content, compact)
+        {
+            let _ = persist_compiled_tokenizer(cache_path, &encoded);
+        }
+        Ok(tokenizer)
     }
 
     fn encode_fast(
@@ -339,19 +376,24 @@ impl Model2VecEmbedder {
         name: &str,
         identity: EmbeddingIdentityBundleV1,
     ) -> SearchResult<Self> {
-        // Experiment B3a: the one place the switch is read.
+        // Experiments B3a and B3b: the one place each switch is read.
         let map_matrix = frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::B3a);
-        Self::load_preverified_with(model_dir, name, identity, map_matrix)
+        let compiled_tokenizer =
+            frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::B3b);
+        Self::load_preverified_with(model_dir, name, identity, map_matrix, compiled_tokenizer)
     }
 
-    /// [`Self::load_preverified`] with the matrix storage chosen by the
-    /// caller: `map_matrix` maps the tensor read-only where that is possible
-    /// (experiment B3a) instead of reading it into the heap.
+    /// [`Self::load_preverified`] with the experiments chosen by the caller:
+    /// `map_matrix` maps the tensor read-only where that is possible
+    /// (experiment B3a) instead of reading it into the heap;
+    /// `compiled_tokenizer` loads the tokenizer through its compiled cache
+    /// (experiment B3b).
     fn load_preverified_with(
         model_dir: &Path,
         name: &str,
         mut identity: EmbeddingIdentityBundleV1,
         map_matrix: bool,
+        compiled_tokenizer: bool,
     ) -> SearchResult<Self> {
         // Validate required files exist
         for filename in &REQUIRED_FILES {
@@ -378,12 +420,11 @@ impl Model2VecEmbedder {
         // Load tokenizer
         let tokenizer_started = Instant::now();
         let tokenizer_path = model_dir.join("tokenizer.json");
-        let tokenizer = Model2VecTokenizer::from_file(&tokenizer_path).map_err(|e| {
-            SearchError::ModelLoadFailed {
+        let tokenizer = Model2VecTokenizer::from_file_with(&tokenizer_path, compiled_tokenizer)
+            .map_err(|e| SearchError::ModelLoadFailed {
                 path: tokenizer_path,
                 source: format!("failed to load tokenizer: {e}").into(),
-            }
-        })?;
+            })?;
         let tokenizer_build_ms = elapsed_ms(tokenizer_started);
         tracing::debug!(
             model = name,
@@ -3185,6 +3226,7 @@ mod tests {
             "b3a",
             EmbeddingIdentityBundleV1::explicit_test_model("b3a", 1),
             map,
+            false,
         )
         .unwrap()
     }
@@ -3266,6 +3308,215 @@ mod tests {
                 &fallback.embed_sync(text).unwrap(),
                 &aligned.embed_sync(text).unwrap(),
                 "B3a fallback embedding bits",
+            );
+        }
+    }
+
+    fn b3b_unigram_tokenizer_json(score_of_ab: f64) -> String {
+        let pieces = [
+            ("<unk>", 0.0),
+            ("a", -1.0),
+            ("b", -1.0),
+            ("ab", score_of_ab),
+            ("abc", -2.0),
+            ("bc", -1.5),
+            ("c", -2.0),
+            ("▁", -0.5),
+            ("▁a", -1.0),
+            ("▁ab", -2.5),
+            ("é", -3.0),
+            ("東", -2.0),
+            ("京", -2.0),
+            ("東京", -3.0),
+        ];
+        let vocab = pieces
+            .iter()
+            .map(|(piece, score)| serde_json::json!([piece, score]))
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [{
+                "id": 0, "content": "<unk>", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }],
+            "normalizer": {"type": "NFKC"},
+            "pre_tokenizer": {
+                "type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": false
+            },
+            "post_processor": null,
+            "decoder": null,
+            "model": {"type": "Unigram", "unk_id": 0, "vocab": vocab, "byte_fallback": false}
+        })
+        .to_string()
+    }
+
+    const B3B_TEXTS: [&str; 8] = [
+        "abc ab a b c",
+        "bcabcabc",
+        "é東京 abé",
+        "zzz unknown ab",
+        "<unk> ab",
+        "",
+        "  ab  ",
+        "東京東京 abcabc é",
+    ];
+
+    fn b3b_ids(tokenizer: &Model2VecTokenizer) -> Vec<Vec<u32>> {
+        let mut out = Vec::new();
+        for text in B3B_TEXTS {
+            for special in [false, true] {
+                out.push(
+                    tokenizer
+                        .encode_fast(text, special)
+                        .unwrap()
+                        .get_ids()
+                        .to_vec(),
+                );
+                out.push(tokenizer.encode(text, special).unwrap().get_ids().to_vec());
+            }
+        }
+        out
+    }
+
+    fn b3b_sha(path: &Path) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(fs::read(path).unwrap()).into()
+    }
+
+    /// Experiment B3b: the compiled cache is written on the first compiled
+    /// load, then served, and gives the same token ids as the ordinary path.
+    #[test]
+    fn b3b_compiled_tokenizer_matches_uncached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        fs::write(&path, b3b_unigram_tokenizer_json(-2.0)).unwrap();
+        let cache = dir.path().join(COMPILED_TOKENIZER_FILENAME);
+
+        let off = Model2VecTokenizer::from_file_with(&path, false).unwrap();
+        assert!(
+            !cache.exists(),
+            "the switch-off path wrote a compiled cache"
+        );
+        let expected = b3b_ids(&off);
+
+        let built = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        assert!(cache.is_file(), "the compiled path wrote no cache");
+        assert_eq!(b3b_ids(&built), expected);
+
+        let cached = load_compiled_tokenizer(&cache, &b3b_sha(&path)).expect("a cache hit");
+        assert_eq!(
+            b3b_ids(&Model2VecTokenizer::CompactUnigram(cached)),
+            expected
+        );
+        let served = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        assert_eq!(b3b_ids(&served), expected);
+        // The switch-off path ignores the cache.
+        assert_eq!(
+            b3b_ids(&Model2VecTokenizer::from_file_with(&path, false).unwrap()),
+            expected
+        );
+    }
+
+    /// Experiment B3b: a cache built from other `tokenizer.json` bytes, or a
+    /// damaged one, is never served; the tokenizer is rebuilt and the cache
+    /// rewritten for the current bytes.
+    #[test]
+    fn b3b_wrong_digest_or_damaged_cache_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        let cache = dir.path().join(COMPILED_TOKENIZER_FILENAME);
+        fs::write(&path, b3b_unigram_tokenizer_json(-2.0)).unwrap();
+        Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let old_sha = b3b_sha(&path);
+        assert!(load_compiled_tokenizer(&cache, &old_sha).is_some());
+
+        // A changed score changes segmentation of "ab..." texts.
+        fs::write(&path, b3b_unigram_tokenizer_json(-0.1)).unwrap();
+        let new_sha = b3b_sha(&path);
+        assert_ne!(old_sha, new_sha);
+        assert!(
+            load_compiled_tokenizer(&cache, &new_sha).is_none(),
+            "a cache keyed by other tokenizer bytes must not be served"
+        );
+        let expected = b3b_ids(&Model2VecTokenizer::from_file_with(&path, false).unwrap());
+        let rebuilt = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        assert_eq!(b3b_ids(&rebuilt), expected);
+        assert!(load_compiled_tokenizer(&cache, &new_sha).is_some());
+        assert!(load_compiled_tokenizer(&cache, &old_sha).is_none());
+
+        // Damage one payload byte: the checksum refuses it.
+        let mut bytes = fs::read(&cache).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        fs::write(&cache, &bytes).unwrap();
+        assert!(load_compiled_tokenizer(&cache, &new_sha).is_none());
+        let repaired = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        assert_eq!(b3b_ids(&repaired), expected);
+        assert!(load_compiled_tokenizer(&cache, &new_sha).is_some());
+
+        // Garbage and a truncated file are refused too.
+        fs::write(&cache, b"not a cache").unwrap();
+        assert!(load_compiled_tokenizer(&cache, &new_sha).is_none());
+        let good = {
+            Model2VecTokenizer::from_file_with(&path, true).unwrap();
+            fs::read(&cache).unwrap()
+        };
+        fs::write(&cache, &good[..good.len() / 2]).unwrap();
+        assert!(load_compiled_tokenizer(&cache, &new_sha).is_none());
+    }
+
+    /// Experiment B3b on the real potion tokenizer, staged into a temp dir
+    /// (the user's model cache is never written): cold and warm compiled
+    /// loads give the ordinary path's ids and embeddings, bit for bit.
+    #[test]
+    #[ignore = "requires a real potion model dir via POTION_FIXTURE_DIR"]
+    fn b3b_real_model_compiled_tokenizer_matches_uncached() {
+        let source = resolve_potion_fixture_dir();
+        let stage = tempfile::tempdir().unwrap();
+        stage_real_potion_model_dir(&source, stage.path());
+        let path = stage.path().join("tokenizer.json");
+        let started = Instant::now();
+        let off = Model2VecTokenizer::from_file_with(&path, false).unwrap();
+        let off_cold_ms = started.elapsed().as_secs_f64() * 1e3;
+        let started = Instant::now();
+        let off_again = Model2VecTokenizer::from_file_with(&path, false).unwrap();
+        let off_warm_ms = started.elapsed().as_secs_f64() * 1e3;
+        let started = Instant::now();
+        let cold = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let cold_ms = started.elapsed().as_secs_f64() * 1e3;
+        let started = Instant::now();
+        let warm = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let warm_ms = started.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "B3b from_file: off cold {off_cold_ms:.1} ms, off warm {off_warm_ms:.1} ms, compiled build {cold_ms:.1} ms, compiled hit {warm_ms:.1} ms"
+        );
+        let mut texts: Vec<&str> = crate::model_manifest::MODEL_CONFORMANCE_TEXTS_V1.to_vec();
+        texts.extend(B3A_TEXTS);
+        texts.extend(B3B_TEXTS);
+        for text in texts {
+            let expected = off.encode_fast(text, false).unwrap();
+            for tokenizer in [&off_again, &cold, &warm] {
+                assert_eq!(
+                    tokenizer.encode_fast(text, false).unwrap().get_ids(),
+                    expected.get_ids(),
+                    "{text:?}"
+                );
+            }
+        }
+        let identity = || EmbeddingIdentityBundleV1::explicit_test_model("b3b", 1);
+        let plain =
+            Model2VecEmbedder::load_preverified_with(stage.path(), "b3b", identity(), false, false)
+                .unwrap();
+        let compiled =
+            Model2VecEmbedder::load_preverified_with(stage.path(), "b3b", identity(), false, true)
+                .unwrap();
+        for text in crate::model_manifest::MODEL_CONFORMANCE_TEXTS_V1 {
+            assert_f32_bits_eq(
+                &compiled.embed_sync(text).unwrap(),
+                &plain.embed_sync(text).unwrap(),
+                "B3b real embedding bits",
             );
         }
     }
