@@ -26609,6 +26609,15 @@ impl FsfsRuntime {
     }
 
     fn one_shot_lexical_config() -> QuillConfig {
+        // Experiment E3: the one place its switch is read.
+        Self::one_shot_lexical_config_with(frankensearch_core::exp::enabled(
+            frankensearch_core::exp::Switch::E3,
+        ))
+    }
+
+    /// [`Self::one_shot_lexical_config`] with experiment E3 (balanced tier
+    /// merges) chosen by the caller.
+    fn one_shot_lexical_config_with(balanced_tier_merges: bool) -> QuillConfig {
         // Keyword segments carry no repair sidecars (bd-2pkpj): they rebuild
         // from sources, so a segment that fails verification is quarantined
         // and its documents reindexed rather than repaired.
@@ -26623,6 +26632,7 @@ impl FsfsRuntime {
             max_ingest_shards: 1,
             deterministic_ingest: true,
             quarantine_on_unrepairable: true,
+            balanced_tier_merges,
             ..QuillConfig::default()
         }
     }
