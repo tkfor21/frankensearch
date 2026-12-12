@@ -1555,10 +1555,119 @@ fn observed_inventory(
     sealed: bool,
     hints: &ReceiptHints,
 ) -> SearchResult<Vec<Observed>> {
+    observed_inventory_with(
+        cx,
+        root,
+        sealed,
+        hints,
+        frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::F1),
+    )
+}
+
+/// `parallel` is experiment F1: walk the tree first, with every check the
+/// serial walk makes, then hash the files on rayon's pool. The result, and
+/// the error when there is one, are the serial walk's: files are collected in
+/// walk order, a hashing error is reported for the first failing file in that
+/// order, and a walk error only after every file the walk reached before it
+/// hashed cleanly. Hashing only reads; nothing is written or flushed.
+fn observed_inventory_with(
+    cx: &Cx,
+    root: &Path,
+    sealed: bool,
+    hints: &ReceiptHints,
+    parallel: bool,
+) -> SearchResult<Vec<Observed>> {
     let mut files = Vec::new();
-    inventory_at(cx, root, root, sealed, 0, hints, &mut files)?;
+    if parallel {
+        use rayon::prelude::*;
+        let mut found = Vec::new();
+        let walked = walk_inventory_at(cx, root, root, sealed, 0, &mut found);
+        let hashed: Vec<SearchResult<Observed>> = found
+            .par_iter()
+            .map(|(path, relative)| {
+                checkpoint(cx)?;
+                let (bytes, sha256, stamp) = hash_file_observed(cx, path, hints.get(relative))?;
+                Ok((
+                    Artifact {
+                        path: relative.clone(),
+                        bytes,
+                        sha256,
+                    },
+                    stamp,
+                ))
+            })
+            .collect();
+        files.reserve_exact(hashed.len());
+        for observed in hashed {
+            files.push(observed?);
+        }
+        walked?;
+    } else {
+        inventory_at(cx, root, root, sealed, 0, hints, &mut files)?;
+    }
     files.sort_unstable_by(|left, right| left.0.path.cmp(&right.0.path));
     Ok(files)
+}
+
+/// [`inventory_at`] without the hashing: the same checks, in the same order,
+/// collecting each regular file's path and generation-relative name.
+fn walk_inventory_at(
+    cx: &Cx,
+    root: &Path,
+    directory: &Path,
+    sealed: bool,
+    depth: usize,
+    found: &mut Vec<(PathBuf, String)>,
+) -> SearchResult<()> {
+    checkpoint(cx)?;
+    if depth > MAX_TREE_DEPTH {
+        return Err(invalid(directory, "bundle tree exceeds depth limit"));
+    }
+    require_directory(directory)?;
+    for entry in fs::read_dir(directory)? {
+        checkpoint(cx)?;
+        let path = entry?.path();
+        if sealed && path == root.join(COMPLETE_GENERATION_MANIFEST) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(invalid(&path, "symlinks are not bundle artifacts"));
+        }
+        if metadata.is_dir() {
+            walk_inventory_at(cx, root, &path, sealed, depth + 1, found)?;
+        } else if metadata.is_file() {
+            if found.len() >= MAX_ARTIFACTS {
+                return Err(invalid(root, "too many bundle artifacts"));
+            }
+            let relative = artifact_relative_path(root, &path)?;
+            found.push((path, relative));
+        } else {
+            return Err(invalid(
+                &path,
+                "only regular files and directories may be published",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `/`-joined UTF-8 generation-relative name of `path`.
+fn artifact_relative_path(root: &Path, path: &Path) -> SearchResult<String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| invalid(path, "artifact escaped bundle root"))?;
+    let mut components = Vec::new();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(invalid(path, "invalid artifact path"));
+        };
+        components.push(
+            name.to_str()
+                .ok_or_else(|| invalid(path, "artifact path is not UTF-8"))?,
+        );
+    }
+    Ok(components.join("/"))
 }
 
 fn same_artifacts(observed: &[Observed], expected: &[Artifact]) -> bool {
@@ -5054,6 +5163,76 @@ mod tests {
             // handle will not bypass ReadOnlyUnanchored if prepared on a read-only
             // store, and the selected generation remains unchanged.
             assert_eq!(cooperative.active(&cx).unwrap(), Some(second));
+        });
+    }
+
+    /// Experiment F1: the parallel inventory equals the serial one on trees of
+    /// 1, 2 and 200 files, and fails with the same error as the serial walk
+    /// for an unreadable file and for a symlink.
+    #[test]
+    fn f1_parallel_inventory_matches_serial() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        type Outcome = Result<Vec<(String, u64, String)>, String>;
+        fn both(cx: &Cx, root: &Path) -> (Outcome, Outcome) {
+            let run = |parallel| -> Outcome {
+                observed_inventory_with(cx, root, false, &ReceiptHints::new(), parallel)
+                    .map(|files| {
+                        files
+                            .into_iter()
+                            .map(|(artifact, _)| (artifact.path, artifact.bytes, artifact.sha256))
+                            .collect()
+                    })
+                    .map_err(|error| error.to_string())
+            };
+            (run(false), run(true))
+        }
+
+        run_test_with_cx(|cx| async move {
+            for count in [1_usize, 2, 200] {
+                let temp = tempfile::tempdir().unwrap();
+                for n in 0..count {
+                    let path = if n % 40 == 39 {
+                        temp.path().join(format!("dir-{}/file-{n:03}", n / 100))
+                    } else {
+                        temp.path().join(format!("file-{n:03}"))
+                    };
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, format!("content {n}").repeat(n + 1)).unwrap();
+                }
+                let (serial, parallel) = both(&cx, temp.path());
+                assert_eq!(serial.as_ref().map(Vec::len), Ok(count));
+                assert_eq!(parallel, serial, "{count} files");
+            }
+
+            // Two unreadable files: both walks report the same one.
+            let temp = tempfile::tempdir().unwrap();
+            for n in 0..30 {
+                fs::write(temp.path().join(format!("file-{n:02}")), [n]).unwrap();
+            }
+            for name in ["file-05", "file-20"] {
+                fs::set_permissions(temp.path().join(name), fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            let (serial, parallel) = both(&cx, temp.path());
+            assert!(serial.is_err(), "{serial:?}");
+            assert_eq!(parallel, serial);
+            for name in ["file-05", "file-20"] {
+                fs::set_permissions(temp.path().join(name), fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
+
+            // A symlink is a walk error in both.
+            std::os::unix::fs::symlink(temp.path().join("file-01"), temp.path().join("link"))
+                .unwrap();
+            let (serial, parallel) = both(&cx, temp.path());
+            assert!(
+                serial
+                    .as_ref()
+                    .is_err_and(|error| error.contains("symlinks are not bundle artifacts")),
+                "{serial:?}"
+            );
+            assert_eq!(parallel, serial);
         });
     }
 }
