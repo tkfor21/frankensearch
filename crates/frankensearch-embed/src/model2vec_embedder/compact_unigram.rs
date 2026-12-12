@@ -283,7 +283,29 @@ impl PieceTrie {
             .copied()
             .map(u32::from_le_bytes)
             .collect::<Vec<_>>();
+        Self::from_checked_parts(first, labels, targets, piece, expected_vocab_len)
+    }
 
+    /// Admit decoded CSR arrays only when they form a tree the builder could
+    /// have produced: consecutive child numbering, sorted labels per node,
+    /// forward edges, in-range piece ids and no nonterminal leaves.
+    fn from_checked_parts(
+        first: Vec<u32>,
+        labels: Vec<u8>,
+        targets: Vec<u32>,
+        piece: Vec<u32>,
+        expected_vocab_len: u32,
+    ) -> Option<Self> {
+        let node_len = piece.len();
+        let node_count = u32::try_from(node_len).ok()?;
+        let edge_count = u32::try_from(labels.len()).ok()?;
+        if node_count == 0
+            || edge_count != node_count - 1
+            || targets.len() != labels.len()
+            || first.len() != node_len.checked_add(1)?
+        {
+            return None;
+        }
         if !targets.iter().copied().eq(1..node_count) {
             return None;
         }
@@ -458,35 +480,10 @@ impl PieceTrie {
         (bytes.len() <= max_bytes).then_some(bytes)
     }
 
-    /// Publish a complete cache file by replacing its directory entry, never
-    /// by truncating an existing inode (which may be hard-linked or in use).
-    /// Keep ordinary symlinks and special entries untouched. The model
-    /// directory is caller-controlled; this is not a hostile-directory lease.
-    /// A cache write failure never prevents using the freshly built trie.
+    /// See [`persist_cache_file`]. A cache write failure never prevents using
+    /// the freshly built trie.
     fn persist_sidecar(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) if !metadata.is_file() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "tokenizer cache destination is not a regular file",
-                ));
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut staged = tempfile::Builder::new()
-            .prefix(".unigram-trie-")
-            .tempfile_in(parent)?;
-        staged.write_all(bytes)?;
-        staged.as_file().sync_all()?;
-        staged.persist(path).map_err(|error| error.error)?;
-        // The directory is not synced: this disposable cache can disappear
-        // after a crash. No model artifact or durable publication depends on it.
-        Ok(())
+        persist_cache_file(path, bytes, ".unigram-trie-")
     }
 
     fn child(&self, node: u32, label: u8) -> Option<u32> {
@@ -513,6 +510,37 @@ impl PieceTrie {
     fn exact(&self, bytes: &[u8]) -> Option<u32> {
         self.piece_id(self.node_for(bytes)?)
     }
+}
+
+/// Publish a complete cache file by replacing its directory entry, never
+/// by truncating an existing inode (which may be hard-linked or in use).
+/// Keep ordinary symlinks and special entries untouched. The model
+/// directory is caller-controlled; this is not a hostile-directory lease.
+/// A cache write failure never prevents using the freshly built value.
+fn persist_cache_file(path: &Path, bytes: &[u8], temp_prefix: &str) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "tokenizer cache destination is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::Builder::new()
+        .prefix(temp_prefix)
+        .tempfile_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).map_err(|error| error.error)?;
+    // The directory is not synced: this disposable cache can disappear
+    // after a crash. No model artifact or durable publication depends on it.
+    Ok(())
 }
 
 /// Load-only Unigram model with the library's exact segmentation.
@@ -551,6 +579,37 @@ impl CompactUnigram {
         Ok(Self {
             trie: PieceTrie::load_or_build(&vocab, sidecar_path.as_deref()),
             vocab,
+            min_score,
+            unk_id,
+            byte_fallback,
+        })
+    }
+
+    /// Experiment B3b: assemble a model from a checksummed compiled cache,
+    /// with the same vocabulary admission as [`Self::new`] but the trie as
+    /// cached (it was built from this vocabulary by [`PieceTrie::build`] or
+    /// admitted by [`PieceTrie::matches_vocab`] when the cache was written).
+    fn from_parts(
+        vocab: Vec<(String, f64)>,
+        trie: PieceTrie,
+        unk_id: Option<usize>,
+        byte_fallback: bool,
+    ) -> Option<Self> {
+        if let Some(unk_id) = unk_id
+            && unk_id >= vocab.len()
+        {
+            return None;
+        }
+        u32::try_from(vocab.len()).ok()?;
+        let mut min_score = f64::INFINITY;
+        for (_, score) in &vocab {
+            if *score < min_score {
+                min_score = *score;
+            }
+        }
+        Some(Self {
+            vocab,
+            trie,
             min_score,
             unk_id,
             byte_fallback,
@@ -745,6 +804,12 @@ impl<'de> Deserialize<'de> for CompactUnigram {
                 return Err(serde::de::Error::missing_field("type"));
             }
         }
+        // Experiment B3b: a model decoded from the compiled cache stands in
+        // for the vocabulary the cache's document omits. The slot is only
+        // ever filled by `load_compiled_tokenizer`.
+        if let Some(model) = PREBUILT_MODEL.with(|slot| slot.borrow_mut().take()) {
+            return Ok(model);
+        }
         let vocab = fields
             .vocab
             .ok_or_else(|| serde::de::Error::custom("Missing vocab"))?;
@@ -767,6 +832,215 @@ pub(super) fn is_unigram_tokenizer(content: &str) -> bool {
     }
     serde_json::from_str::<Document>(content)
         .is_ok_and(|document| document.model.kind.as_deref() == Some("Unigram"))
+}
+
+/// Filename of the experiment-B3b compiled tokenizer cache next to
+/// `tokenizer.json`: the whole compact tokenizer (the document without its
+/// vocabulary, the vocabulary, and the trie), keyed by the SHA-256 of the
+/// `tokenizer.json` bytes it was built from.
+pub(super) const COMPILED_TOKENIZER_FILENAME: &str = ".tokenizer.compiled.v1";
+
+const COMPILED_MAGIC: &[u8; 8] = b"FSUTOK01";
+/// Magic, source SHA-256, payload SHA-256, payload length.
+const COMPILED_HEADER_BYTES: usize = 8 + 32 + 32 + 8;
+/// Read ceiling for the cache; the real potion cache is about 30 MB.
+const MAX_COMPILED_BYTES: usize = 1 << 30;
+
+thread_local! {
+    static PREBUILT_MODEL: RefCell<Option<CompactUnigram>> = const { RefCell::new(None) };
+}
+
+/// Clears the prebuilt-model slot on every exit, so a model that a failed
+/// deserialization did not consume can never leak into a later load.
+struct PrebuiltModelGuard;
+
+impl PrebuiltModelGuard {
+    fn set(model: CompactUnigram) -> Self {
+        PREBUILT_MODEL.with(|slot| slot.replace(Some(model)));
+        Self
+    }
+
+    fn consumed() -> bool {
+        PREBUILT_MODEL.with(|slot| slot.borrow().is_none())
+    }
+}
+
+impl Drop for PrebuiltModelGuard {
+    fn drop(&mut self) {
+        PREBUILT_MODEL.with(|slot| slot.replace(None));
+    }
+}
+
+/// Encode the compiled cache of a tokenizer that was just built from
+/// `content` (whose SHA-256 is `source_sha256`) through the ordinary path.
+pub(super) fn encode_compiled_tokenizer(
+    source_sha256: &[u8; 32],
+    content: &str,
+    tokenizer: &CompactUnigramTokenizer,
+) -> Option<Vec<u8>> {
+    let mut document: serde_json::Value = serde_json::from_str(content).ok()?;
+    document
+        .get_mut("model")?
+        .as_object_mut()?
+        .remove("vocab")?;
+    let rest = serde_json::to_vec(&document).ok()?;
+    let model = tokenizer.get_model();
+    let trie = &model.trie;
+
+    let mut payload = Vec::new();
+    let put_len = |payload: &mut Vec<u8>, len: usize| -> Option<()> {
+        payload.extend_from_slice(&u64::try_from(len).ok()?.to_le_bytes());
+        Some(())
+    };
+    put_len(&mut payload, rest.len())?;
+    payload.extend_from_slice(&rest);
+    let unk_id = match model.unk_id {
+        Some(id) => u64::try_from(id).ok()?,
+        None => u64::MAX,
+    };
+    payload.extend_from_slice(&unk_id.to_le_bytes());
+    payload.push(u8::from(model.byte_fallback));
+    put_len(&mut payload, model.vocab.len())?;
+    for (piece, _) in &model.vocab {
+        payload.extend_from_slice(&u32::try_from(piece.len()).ok()?.to_le_bytes());
+    }
+    for (piece, _) in &model.vocab {
+        payload.extend_from_slice(piece.as_bytes());
+    }
+    for (_, score) in &model.vocab {
+        payload.extend_from_slice(&score.to_bits().to_le_bytes());
+    }
+    put_len(&mut payload, trie.piece.len())?;
+    put_len(&mut payload, trie.labels.len())?;
+    for &value in &trie.first {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload.extend_from_slice(&trie.labels);
+    for &value in &trie.targets {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    for &value in &trie.piece {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+
+    let mut out = Vec::with_capacity(COMPILED_HEADER_BYTES.checked_add(payload.len())?);
+    out.extend_from_slice(COMPILED_MAGIC);
+    out.extend_from_slice(source_sha256);
+    let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
+    out.extend_from_slice(&payload_sha256);
+    out.extend_from_slice(&u64::try_from(payload.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(&payload);
+    Some(out)
+}
+
+/// Atomically publish an encoded compiled cache (temp file + rename).
+pub(super) fn persist_compiled_tokenizer(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    persist_cache_file(path, bytes, ".tokenizer-compiled-")
+}
+
+/// Bounds-checked little-endian reader over a cache payload.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        if len > self.0.len() {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(len);
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn len(&mut self) -> Option<usize> {
+        usize::try_from(self.u64()?).ok()
+    }
+
+    fn u32s(&mut self, count: usize) -> Option<Vec<u32>> {
+        let raw = self.take(count.checked_mul(4)?)?;
+        Some(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect(),
+        )
+    }
+}
+
+/// Load the compiled cache at `path` if it was built from a `tokenizer.json`
+/// whose SHA-256 is `source_sha256` and its payload checksum holds; `None`
+/// (the caller builds normally) on any mismatch, damage or I/O error.
+pub(super) fn load_compiled_tokenizer(
+    path: &Path,
+    source_sha256: &[u8; 32],
+) -> Option<CompactUnigramTokenizer> {
+    let bytes = PieceTrie::read_sidecar(path, MAX_COMPILED_BYTES)?;
+    if bytes.len() < COMPILED_HEADER_BYTES
+        || &bytes[0..8] != COMPILED_MAGIC
+        || &bytes[8..40] != source_sha256.as_slice()
+    {
+        return None;
+    }
+    let payload_len = usize::try_from(u64::from_le_bytes(bytes[72..80].try_into().ok()?)).ok()?;
+    let payload = &bytes[COMPILED_HEADER_BYTES..];
+    if payload.len() != payload_len {
+        return None;
+    }
+    let payload_sha256: [u8; 32] = Sha256::digest(payload).into();
+    if &bytes[40..72] != payload_sha256.as_slice() {
+        return None;
+    }
+
+    let mut cursor = Cursor(payload);
+    let rest_len = cursor.len()?;
+    let rest = cursor.take(rest_len)?;
+    let unk_id = match cursor.u64()? {
+        u64::MAX => None,
+        id => Some(usize::try_from(id).ok()?),
+    };
+    let byte_fallback = match cursor.take(1)?[0] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let vocab_len = cursor.len()?;
+    let vocab_len_u32 = u32::try_from(vocab_len).ok()?;
+    let lengths = cursor.u32s(vocab_len)?;
+    let total = lengths.iter().try_fold(0_usize, |sum, &len| {
+        sum.checked_add(usize::try_from(len).ok()?)
+    })?;
+    let text = std::str::from_utf8(cursor.take(total)?).ok()?;
+    let scores = cursor.take(vocab_len.checked_mul(8)?)?;
+    let mut vocab = Vec::new();
+    vocab.try_reserve_exact(vocab_len).ok()?;
+    let mut offset = 0_usize;
+    for (&len, raw) in lengths.iter().zip(scores.as_chunks::<8>().0) {
+        let end = offset.checked_add(usize::try_from(len).ok()?)?;
+        let piece = text.get(offset..end)?;
+        vocab.push((piece.to_owned(), f64::from_bits(u64::from_le_bytes(*raw))));
+        offset = end;
+    }
+    let node_len = cursor.len()?;
+    let edge_len = cursor.len()?;
+    let first = cursor.u32s(node_len.checked_add(1)?)?;
+    let labels = cursor.take(edge_len)?.to_vec();
+    let targets = cursor.u32s(edge_len)?;
+    let piece = cursor.u32s(node_len)?;
+    if !cursor.0.is_empty() {
+        return None;
+    }
+    let trie = PieceTrie::from_checked_parts(first, labels, targets, piece, vocab_len_u32)?;
+    let model = CompactUnigram::from_parts(vocab, trie, unk_id, byte_fallback)?;
+
+    let _guard = PrebuiltModelGuard::set(model);
+    let tokenizer = serde_json::from_slice::<CompactUnigramTokenizer>(rest).ok()?;
+    // The document's model must have been the one decoded here.
+    PrebuiltModelGuard::consumed().then_some(tokenizer)
 }
 
 #[cfg(test)]
