@@ -302,7 +302,10 @@ impl CompleteGenerationStore {
                 "invalid bundle inventory version, identity, or empty file set",
             ));
         }
-        if inventory(cx, &path, true)? != manifest.files {
+        let receipts = frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::C2);
+        let (matches, _) =
+            self.admit_inventory(cx, id, manifest_sha256, &path, &manifest.files, receipts)?;
+        if !matches {
             return Err(invalid(
                 &path,
                 "bundle files differ from their sealed inventory",

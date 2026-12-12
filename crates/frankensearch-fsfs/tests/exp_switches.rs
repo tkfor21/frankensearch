@@ -479,3 +479,327 @@ fn c1b_generation_matches_switch_off() {
 fn switches_len(label: &str) -> usize {
     label.split('+').count()
 }
+
+/// Longer than the digest memo's fine-grained settling margin (100 ms): a
+/// receipt entry is honored only for a file whose ctime is that old.
+const C2_SETTLE: Duration = Duration::from_millis(250);
+
+impl Fixture {
+    fn receipts(&self) -> PathBuf {
+        self.store.join("digest-receipts")
+    }
+
+    /// The selected generation id (second line of `FSFS-CURRENT`).
+    fn current_generation(&self) -> String {
+        fs::read_to_string(self.store.join("FSFS-CURRENT"))
+            .expect("selection pointer")
+            .lines()
+            .nth(1)
+            .expect("generation id line")
+            .to_owned()
+    }
+
+    /// A search with C2 on: its hits, and the bytes its admission read.
+    fn c2_search(&self, label: &str) -> (Vec<String>, u64) {
+        let timing = self
+            .directory
+            .path()
+            .join(format!("timing-c2-{label}.jsonl"));
+        let output = execute(
+            self.command("search", &["sharedtoken", "--no-daemon"])
+                .env("FSFS_EXP_C2", "1")
+                .env(TIMING_ENV, &timing),
+        );
+        let value = json_output(&output);
+        let mut paths: Vec<String> = value["data"]["hits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("hits: {value}"))
+            .iter()
+            .map(|hit| hit["path"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        paths.sort();
+        let admits: Vec<Value> = fs::read_to_string(&timing)
+            .expect("timing report")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("one JSON object per line"))
+            .filter(|line| line["stage"] == "admit_hash")
+            .collect();
+        assert!(!admits.is_empty(), "{label}: no admit_hash stage");
+        assert!(
+            admits
+                .iter()
+                .all(|line| line["switches"] == serde_json::json!(["C2"])),
+            "{label}: {admits:?}"
+        );
+        let read = admits
+            .iter()
+            .map(|line| line["read_bytes"].as_u64().expect("read_bytes"))
+            .sum();
+        eprintln!(
+            "C2 {label}: {} admit_hash stage(s), read_bytes {read}",
+            admits.len()
+        );
+        (paths, read)
+    }
+
+    /// Exit code of a search, with or without C2, that must fail.
+    fn failing_search(&self, c2: bool) -> Option<i32> {
+        let mut command = self.command("search", &["sharedtoken", "--no-daemon"]);
+        if c2 {
+            command.env("FSFS_EXP_C2", "1");
+        }
+        let output = execute(&mut command);
+        assert!(
+            !output.status.success(),
+            "a tampered store was admitted (C2 {c2}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        output.status.code()
+    }
+
+    /// The largest file of the selected generation other than its sealed
+    /// inventory.
+    fn tamper_target(&self) -> PathBuf {
+        let generation = self
+            .store
+            .join("generations")
+            .join(self.current_generation());
+        let mut files: Vec<PathBuf> = digests(&generation)
+            .into_keys()
+            .filter(|name| name != "FSFS-BUNDLE.json")
+            .map(|name| generation.join(name))
+            .collect();
+        files.sort_by_key(|path| fs::metadata(path).expect("metadata").len());
+        files.pop().expect("a generation file")
+    }
+}
+
+/// `read_bytes` of each line for `stage` in a timing report, in order.
+fn stage_reads(timing: &Path, stage: &str) -> Vec<u64> {
+    let reads: Vec<u64> = fs::read_to_string(timing)
+        .expect("timing report")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("one JSON object per line"))
+        .filter(|line| line["stage"] == stage)
+        .map(|line| line["read_bytes"].as_u64().expect("read_bytes"))
+        .collect();
+    assert!(
+        !reads.is_empty(),
+        "no {stage} stage in {}",
+        timing.display()
+    );
+    reads
+}
+
+/// Total length of every regular file under a generation directory.
+fn generation_bytes(generation: &Path) -> u64 {
+    fn walk(folder: &Path) -> u64 {
+        let mut total = 0;
+        for entry in fs::read_dir(folder).expect("read generation") {
+            let path = entry.expect("entry").path();
+            let metadata = fs::symlink_metadata(&path).expect("metadata");
+            if metadata.is_dir() {
+                total += walk(&path);
+            } else {
+                total += metadata.len();
+            }
+        }
+        total
+    }
+    walk(generation)
+}
+
+/// Flip the first byte of `path` in place, keeping its length; optionally put
+/// its mtime back (ctime still moves). Returns the original byte.
+fn flip_first_byte(path: &Path, restore_mtime: bool) -> u8 {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let modified = fs::metadata(path)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open for tampering");
+    let mut first = [0_u8; 1];
+    file.read_exact(&mut first).expect("read first byte");
+    file.seek(SeekFrom::Start(0)).expect("seek");
+    file.write_all(&[first[0] ^ 0x5a]).expect("tamper");
+    if restore_mtime {
+        file.set_modified(modified).expect("restore mtime");
+    }
+    drop(file);
+    if restore_mtime {
+        assert_eq!(
+            fs::metadata(path)
+                .expect("metadata")
+                .modified()
+                .expect("mtime"),
+            modified
+        );
+    }
+    first[0]
+}
+
+fn put_first_byte(path: &Path, byte: u8) {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open to restore");
+    file.write_all(&[byte]).expect("restore byte");
+}
+
+#[test]
+fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
+    let fixture = Fixture::lexical_store();
+    let all = vec![
+        "alpha.md".to_owned(),
+        "beta.md".to_owned(),
+        "gamma.md".to_owned(),
+    ];
+    let names = |paths: Vec<String>| -> Vec<String> {
+        paths
+            .into_iter()
+            .map(|path| {
+                Path::new(&path)
+                    .file_name()
+                    .expect("hit file name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    };
+    let off = names(fixture.search_paths());
+    assert_eq!(off, all);
+    assert!(!fixture.receipts().exists(), "switch off wrote a receipt");
+
+    // First C2 admission reads and records; the second reads nothing.
+    std::thread::sleep(C2_SETTLE);
+    let (hits, read) = fixture.c2_search("first");
+    assert_eq!(names(hits), off);
+    assert!(read > 0, "the first admission must read");
+    let receipt = fixture
+        .receipts()
+        .join(format!("{}.v1", fixture.current_generation()));
+    assert!(receipt.is_file(), "no receipt at {}", receipt.display());
+    let (hits, read) = fixture.c2_search("second");
+    assert_eq!(names(hits), off);
+    assert_eq!(read, 0, "a matching receipt must spare every read");
+
+    // A C2 mutation admits its predecessor from the primed receipt, so every
+    // admission of the predecessor reads nothing, and the receipt's hits serve
+    // the in-process memo, so retention never re-reads the predecessor. It
+    // records the new generation's receipt at seal.
+    //
+    // Retention does re-admit the successor it just sealed. Whether those
+    // files are read again depends on whether their ctimes had settled
+    // (100 ms) when sealed, so that number varies between runs with the
+    // switch on or off; it is bounded here, not compared against a
+    // switch-off run (which flaked: its own number varies the same way).
+    let predecessor = fixture
+        .store
+        .join("generations")
+        .join(fixture.current_generation());
+    let predecessor_bytes = generation_bytes(&predecessor);
+    let timing = fixture.directory.path().join("timing-c2-delete.jsonl");
+    let deleted = execute(
+        fixture
+            .command("delete", &["alpha.md"])
+            .env("FSFS_EXP_C2", "1")
+            .env(TIMING_ENV, &timing),
+    );
+    let admits = stage_reads(&timing, "admit_hash");
+    let retention = stage_reads(&timing, "retention");
+    eprintln!("C2 delete: admit_hash {admits:?}, retention {retention:?}");
+    assert!(
+        admits.len() >= 2,
+        "expected the predecessor's admissions and retention's: {admits:?}"
+    );
+    let (retention_admit, predecessor_admits) = admits.split_last().expect("admissions");
+    assert!(
+        predecessor_admits.iter().all(|read| *read == 0),
+        "every admission of the receipted predecessor must read nothing: {admits:?}"
+    );
+    assert_eq!(retention.len(), 1);
+    let deleted = json_output(&deleted);
+    assert_eq!(deleted["data"]["deleted"], 1);
+    let successor = deleted["data"]["generation_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("generation_id: {deleted}"))
+        .to_owned();
+    assert_eq!(successor, fixture.current_generation());
+    // Every byte retention reads is read by its one admission of the selected
+    // successor, and at most the successor's files once: never the predecessor.
+    let successor_bytes = generation_bytes(&fixture.store.join("generations").join(&successor));
+    eprintln!(
+        "C2 delete: successor {successor_bytes} bytes, predecessor {predecessor_bytes} bytes"
+    );
+    assert_eq!(
+        retention[0], *retention_admit,
+        "retention read outside its admission of the successor"
+    );
+    assert!(
+        retention[0] <= successor_bytes,
+        "retention read {} bytes, more than the successor's {successor_bytes} (predecessor {predecessor_bytes})",
+        retention[0]
+    );
+    let receipt = fixture.receipts().join(format!("{successor}.v1"));
+    assert!(receipt.is_file(), "seal wrote no receipt");
+    std::thread::sleep(C2_SETTLE);
+    let remaining = vec!["beta.md".to_owned(), "gamma.md".to_owned()];
+    // Files written within the settling margin of the seal's final hash are
+    // read once more here (all of them in this tiny store); then none.
+    let (hits, after_seal) = fixture.c2_search("after-delete");
+    assert_eq!(names(hits), remaining);
+    let (hits, read) = fixture.c2_search("after-delete-again");
+    assert_eq!(names(hits), remaining);
+    assert_eq!(read, 0);
+    eprintln!("C2 first admission after a C2 delete read {after_seal} bytes");
+
+    // A garbage receipt is ignored: same hits, every file read.
+    fs::write(&receipt, b"\x00\xffnot a receipt").expect("corrupt receipt");
+    let (hits, read) = fixture.c2_search("garbage-receipt");
+    assert_eq!(names(hits), remaining);
+    assert!(read > 0, "a garbage receipt must not spare reads");
+
+    // Nothing set: the receipts folder is ignored by search and mutation.
+    assert_eq!(names(fixture.search_paths()), remaining);
+    let again = execute(&mut fixture.command("delete", &["beta.md"]));
+    assert_eq!(json_output(&again)["data"]["deleted"], 1);
+    assert_eq!(names(fixture.search_paths()), vec!["gamma.md".to_owned()]);
+    assert!(fixture.receipts().is_dir());
+    let unreceipted = fixture
+        .receipts()
+        .join(format!("{}.v1", fixture.current_generation()));
+    assert!(!unreceipted.exists(), "switch-off delete wrote a receipt");
+
+    // Receipted again, then tampered: C2 must fail exactly as switch-off.
+    std::thread::sleep(C2_SETTLE);
+    fixture.c2_search("before-tamper");
+    let (_, read) = fixture.c2_search("receipted");
+    assert_eq!(read, 0);
+    let target = fixture.tamper_target();
+    let original = flip_first_byte(&target, false);
+    std::thread::sleep(C2_SETTLE);
+    let c2_code = fixture.failing_search(true);
+    assert_eq!(c2_code, fixture.failing_search(false), "tamper exit codes");
+
+    // Healthy again, receipted again, then tampered with mtime restored.
+    put_first_byte(&target, original);
+    std::thread::sleep(C2_SETTLE);
+    let (hits, read) = fixture.c2_search("restored");
+    assert_eq!(names(hits), vec!["gamma.md".to_owned()]);
+    assert!(read > 0);
+    let (_, read) = fixture.c2_search("restored-again");
+    assert_eq!(read, 0);
+    flip_first_byte(&target, true);
+    std::thread::sleep(C2_SETTLE);
+    let c2_code = fixture.failing_search(true);
+    assert_eq!(
+        c2_code,
+        fixture.failing_search(false),
+        "tamper with restored mtime exit codes"
+    );
+}

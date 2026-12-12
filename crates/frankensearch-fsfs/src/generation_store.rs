@@ -758,11 +758,18 @@ impl GenerationBuild {
         }
         // Detect modifications during validation/sealing before any selection
         // change. Published readers also recheck this inventory on admission.
-        {
+        let observed = {
             let _stage = frankensearch_core::exp::stage("seal_hash");
-            if inventory(cx, &self.path, true)? != manifest.files {
+            let observed = observed_inventory(cx, &self.path, true, &ReceiptHints::new())?;
+            if !same_artifacts(&observed, &manifest.files) {
                 return Err(invalid(&self.path, "bundle changed while being sealed"));
             }
+            observed
+        };
+        // Switch C2: the next process admitting this generation reads only
+        // the files whose stamps were not yet settled when hashed here.
+        if frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::C2) {
+            digest_receipt::write(&self.store.root, &self.id, &manifest_sha256, &observed);
         }
         Ok(manifest_sha256)
     }
@@ -1530,10 +1537,36 @@ struct Artifact {
 }
 
 fn inventory(cx: &Cx, root: &Path, sealed: bool) -> SearchResult<Vec<Artifact>> {
+    Ok(observed_inventory(cx, root, sealed, &ReceiptHints::new())?
+        .into_iter()
+        .map(|(artifact, _)| artifact)
+        .collect())
+}
+
+/// One inventoried file, with the stamp a digest receipt may record for it
+/// (see `hash_file_observed`).
+type Observed = (Artifact, Option<digest_memo::Stamp>);
+
+/// [`inventory`], also returning each file's recordable stamp. A file whose
+/// generation-relative path has an entry in `hints` may be served from it.
+fn observed_inventory(
+    cx: &Cx,
+    root: &Path,
+    sealed: bool,
+    hints: &ReceiptHints,
+) -> SearchResult<Vec<Observed>> {
     let mut files = Vec::new();
-    inventory_at(cx, root, root, sealed, 0, &mut files)?;
-    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    inventory_at(cx, root, root, sealed, 0, hints, &mut files)?;
+    files.sort_unstable_by(|left, right| left.0.path.cmp(&right.0.path));
     Ok(files)
+}
+
+fn same_artifacts(observed: &[Observed], expected: &[Artifact]) -> bool {
+    observed.len() == expected.len()
+        && observed
+            .iter()
+            .zip(expected)
+            .all(|((artifact, _), expected)| artifact == expected)
 }
 
 fn inventory_at(
@@ -1542,7 +1575,8 @@ fn inventory_at(
     directory: &Path,
     sealed: bool,
     depth: usize,
-    files: &mut Vec<Artifact>,
+    hints: &ReceiptHints,
+    files: &mut Vec<Observed>,
 ) -> SearchResult<()> {
     checkpoint(cx)?;
     if depth > MAX_TREE_DEPTH {
@@ -1560,7 +1594,7 @@ fn inventory_at(
             return Err(invalid(&path, "symlinks are not bundle artifacts"));
         }
         if metadata.is_dir() {
-            inventory_at(cx, root, &path, sealed, depth + 1, files)?;
+            inventory_at(cx, root, &path, sealed, depth + 1, hints, files)?;
         } else if metadata.is_file() {
             if files.len() >= MAX_ARTIFACTS {
                 return Err(invalid(root, "too many bundle artifacts"));
@@ -1578,12 +1612,16 @@ fn inventory_at(
                         .ok_or_else(|| invalid(&path, "artifact path is not UTF-8"))?,
                 );
             }
-            let (bytes, sha256) = hash_file(cx, &path)?;
-            files.push(Artifact {
-                path: components.join("/"),
-                bytes,
-                sha256,
-            });
+            let relative = components.join("/");
+            let (bytes, sha256, stamp) = hash_file_observed(cx, &path, hints.get(&relative))?;
+            files.push((
+                Artifact {
+                    path: relative,
+                    bytes,
+                    sha256,
+                },
+                stamp,
+            ));
         } else {
             return Err(invalid(
                 &path,
@@ -1594,13 +1632,70 @@ fn inventory_at(
     Ok(())
 }
 
+/// The 32 bytes of a 64-digit lowercase hex SHA-256; `None` for anything else.
+#[cfg(unix)]
+fn sha256_from_hex(text: &str) -> Option<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let nibble = |digit: u8| match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    };
+    let mut raw = [0_u8; 32];
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, [high, low]) in raw.iter_mut().zip(pairs) {
+        *byte = (nibble(*high)? << 4) | nibble(*low)?;
+    }
+    Some(raw)
+}
+
+#[cfg(test)]
 fn hash_file(cx: &Cx, path: &Path) -> SearchResult<(u64, String)> {
+    let (bytes, sha256, _) = hash_file_observed(cx, path, None)?;
+    Ok((bytes, sha256))
+}
+
+/// Length and SHA-256 hex of `path`, and the stamp under which that digest
+/// holds for any file presenting it: `Some` only when no later write could
+/// leave the stamp unchanged (a memo or receipt entry, or a read during which
+/// the stamp held and whose start the stamp predates by the settling margin),
+/// so a digest receipt may record it.
+///
+/// `hint` is a digest receipt entry for this path, already restricted to the
+/// sealed inventory's expected digest (see `digest_receipt`). It is used
+/// without reading only when the open file presents exactly its stamp and
+/// that stamp is settled now; otherwise the file is hashed.
+fn hash_file_observed(
+    cx: &Cx,
+    path: &Path,
+    hint: Option<&(digest_memo::Stamp, String)>,
+) -> SearchResult<(u64, String, Option<digest_memo::Stamp>)> {
     let mut file = open_regular(path)?;
     #[cfg(unix)]
     let stamp = digest_memo::Stamp::of(&file.metadata()?);
     #[cfg(unix)]
+    if let Some((vouched, sha256)) = hint
+        && *vouched == stamp
+    {
+        let now = SystemTime::now();
+        if stamp.settled_before(now)
+            && let Some(raw) = sha256_from_hex(sha256)
+        {
+            // Serve later passes in this process (retention re-verifying this
+            // generation, say) exactly as a real read would have: same key,
+            // same stamp, and `remember` repeats the settling check.
+            digest_memo::remember(stamp, now, raw);
+            return Ok((stamp.bytes(), sha256.clone(), Some(stamp)));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = hint;
+    #[cfg(unix)]
     if let Some(sha256) = digest_memo::recall(&stamp) {
-        return Ok((stamp.bytes(), ContentHasher::to_hex(&sha256)));
+        return Ok((stamp.bytes(), ContentHasher::to_hex(&sha256), Some(stamp)));
     }
     let started = SystemTime::now();
     let mut hasher = Sha256::new();
@@ -1621,12 +1716,18 @@ fn hash_file(cx: &Cx, path: &Path) -> SearchResult<(u64, String)> {
     frankensearch_core::exp::count_read(total);
     let sha256: [u8; 32] = hasher.finalize().into();
     #[cfg(unix)]
-    if total == stamp.bytes() && digest_memo::Stamp::of(&file.metadata()?) == stamp {
-        digest_memo::remember(stamp, started, sha256);
-    }
+    let recordable = (total == stamp.bytes() && digest_memo::Stamp::of(&file.metadata()?) == stamp)
+        .then(|| {
+            digest_memo::remember(stamp, started, sha256);
+            stamp
+        })
+        .filter(|stamp| stamp.settled_before(started));
     #[cfg(not(unix))]
-    let _ = started;
-    Ok((total, ContentHasher::to_hex(&sha256)))
+    let recordable = {
+        let _ = started;
+        None
+    };
+    Ok((total, ContentHasher::to_hex(&sha256), recordable))
 }
 
 /// Digests this process computed for bundle files, keyed by file identity and
@@ -1641,7 +1742,8 @@ fn hash_file(cx: &Cx, path: &Path) -> SearchResult<(u64, String)> {
 /// set, and a digest is remembered only for a file whose ctime predates the
 /// hash by more than the timestamp granularity, so a write in the same clock
 /// tick as the previous one cannot go unseen. A new process starts empty and
-/// reads every byte. What a memo gives up is noticing media corruption between
+/// reads every byte, unless experiment switch C2 lets admission use a digest
+/// receipt (see `digest_receipt`). What a memo gives up is noticing media corruption between
 /// two passes in one process, which a re-read served from the page cache
 /// rarely could; the seed copy still checks every byte it reads against the
 /// sealed inventory, and sealing a successor checks every file it shares
@@ -1727,6 +1829,299 @@ mod digest_memo {
             memo.clear();
         }
         memo.insert((stamp.device, stamp.inode), (stamp, sha256));
+    }
+}
+
+/// Without Unix stamps nothing is memoized or recorded.
+#[cfg(not(unix))]
+mod digest_memo {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Stamp;
+}
+
+/// Digest receipt entries usable by one inventory pass: generation-relative
+/// path to the stamp a previous process hashed it under and the digest the
+/// sealed inventory expects for it.
+type ReceiptHints = std::collections::HashMap<String, (digest_memo::Stamp, String)>;
+
+/// Experiment switch C2: the `digest_memo` persisted across processes, one
+/// receipt per generation at `<store root>/digest-receipts/<id>.v1`, outside
+/// `generations/` so no bundle inventory ever sees it.
+///
+/// INVARIANT: a receipt is a hint about file content keyed by the file's
+/// stamp; the sealed inventory stays the authority. An entry is used only
+/// when (1) the whole receipt is well formed and names this generation id and
+/// this sealed inventory digest, (2) its path is a plain relative path, (3)
+/// its length and digest EQUAL the sealed inventory's for that path
+/// (`load`), and (4) the opened file presents exactly its stamp (device,
+/// inode, length, mtime and ctime to the nanosecond) and that stamp is
+/// settled now (`hash_file_observed`). Anything else is ignored and the file
+/// is read. A receipt therefore can only save reading a file whose stamp is
+/// the one it had when a process hashed it to the expected digest; it can
+/// never make a file pass with a digest the inventory does not expect. Only
+/// stamps settled when their bytes were hashed are written (the memo's rule),
+/// so a later write in the same timestamp tick cannot go unseen.
+///
+/// Same trust limit as the model folder's `.verified` file: a same-user
+/// process can alter a file and its receipt together, and media decay under
+/// an unchanged stamp is not noticed until the file is read again (repair
+/// always reads). Any defect makes the receipt (or entry) be ignored, never an
+/// error; writing is best effort and never fails the command.
+#[cfg(unix)]
+mod digest_receipt {
+    use std::collections::HashMap;
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, ErrorKind, Write};
+    use std::path::{Component, Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::digest_memo::Stamp;
+    use super::{Artifact, MAX_ARTIFACTS, Observed, ReceiptHints};
+
+    pub(super) const FOLDER: &str = "digest-receipts";
+    const MAGIC: &str = "FSFS-DIGEST-RECEIPT";
+    const SCHEMA_VERSION: u16 = 1;
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        magic: String,
+        schema_version: u16,
+        generation: String,
+        manifest_sha256: String,
+        entries: Vec<Entry>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        path: String,
+        device: u64,
+        inode: u64,
+        bytes: u64,
+        modified: (i64, i64),
+        changed: (i64, i64),
+        sha256: String,
+    }
+
+    pub(super) fn location(root: &Path, generation: &str) -> PathBuf {
+        root.join(FOLDER).join(format!("{generation}.v1"))
+    }
+
+    /// The usable entries of `generation`'s receipt; empty when it is absent
+    /// or defective in any way.
+    pub(super) fn load(
+        root: &Path,
+        generation: &str,
+        manifest_sha256: &str,
+        expected: &[Artifact],
+    ) -> ReceiptHints {
+        load_checked(
+            root,
+            generation,
+            manifest_sha256,
+            expected,
+            SystemTime::now(),
+        )
+        .unwrap_or_default()
+    }
+
+    fn load_checked(
+        root: &Path,
+        generation: &str,
+        manifest_sha256: &str,
+        expected: &[Artifact],
+        now: SystemTime,
+    ) -> Option<ReceiptHints> {
+        let bytes = super::read_bounded_regular(&location(root, generation), MAX_BYTES).ok()?;
+        let receipt: Receipt = serde_json::from_slice(&bytes).ok()?;
+        if receipt.magic != MAGIC
+            || receipt.schema_version != SCHEMA_VERSION
+            || receipt.generation != generation
+            || receipt.manifest_sha256 != manifest_sha256
+            || receipt.entries.len() > MAX_ARTIFACTS
+        {
+            return None;
+        }
+        let expected: HashMap<&str, (u64, &str)> = expected
+            .iter()
+            .map(|artifact| {
+                (
+                    artifact.path.as_str(),
+                    (artifact.bytes, artifact.sha256.as_str()),
+                )
+            })
+            .collect();
+        let mut hints = ReceiptHints::new();
+        for entry in receipt.entries {
+            let stamp = Stamp {
+                device: entry.device,
+                inode: entry.inode,
+                bytes: entry.bytes,
+                modified: entry.modified,
+                changed: entry.changed,
+            };
+            // The invariant: only an entry agreeing with the sealed inventory
+            // can stand in for reading the file.
+            let agrees = expected
+                .get(entry.path.as_str())
+                .is_some_and(|(bytes, sha256)| *bytes == entry.bytes && *sha256 == entry.sha256);
+            if agrees && plain_relative(&entry.path) && stamp.settled_before(now) {
+                hints.insert(entry.path, (stamp, entry.sha256));
+            }
+        }
+        Some(hints)
+    }
+
+    fn plain_relative(path: &str) -> bool {
+        !path.is_empty()
+            && !path.contains('\\')
+            && path.split('/').all(|part| {
+                let mut components = Path::new(part).components();
+                matches!(
+                    (components.next(), components.next()),
+                    (Some(Component::Normal(_)), None)
+                ) && part != "."
+                    && part != ".."
+            })
+    }
+
+    /// Record the recordable stamps of an inventory that matched the sealed
+    /// inventory of `generation`. Failure is logged at debug level only.
+    pub(super) fn write(root: &Path, generation: &str, manifest_sha256: &str, files: &[Observed]) {
+        if let Err(error) = write_checked(root, generation, manifest_sha256, files) {
+            tracing::debug!(%error, generation, "digest receipt not written");
+        }
+    }
+
+    fn write_checked(
+        root: &Path,
+        generation: &str,
+        manifest_sha256: &str,
+        files: &[Observed],
+    ) -> io::Result<()> {
+        let entries = files
+            .iter()
+            .filter_map(|(artifact, stamp)| {
+                stamp.map(|stamp| Entry {
+                    path: artifact.path.clone(),
+                    device: stamp.device,
+                    inode: stamp.inode,
+                    bytes: stamp.bytes,
+                    modified: stamp.modified,
+                    changed: stamp.changed,
+                    sha256: artifact.sha256.clone(),
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&Receipt {
+            magic: MAGIC.to_owned(),
+            schema_version: SCHEMA_VERSION,
+            generation: generation.to_owned(),
+            manifest_sha256: manifest_sha256.to_owned(),
+            entries,
+        })
+        .map_err(io::Error::other)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(io::Error::other("digest receipt exceeds its size bound"));
+        }
+        let folder = root.join(FOLDER);
+        match fs::create_dir(&folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        if !fs::symlink_metadata(&folder)?.is_dir() {
+            return Err(io::Error::other("digest receipt folder is not a directory"));
+        }
+        // Temporary file and rename: a reader sees a whole receipt or none,
+        // and concurrent writers resolve to the last rename. Not synced: a
+        // receipt lost or emptied by a crash only costs a re-hash.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let temporary = folder.join(format!(".{generation}.{}.{nanos}.tmp", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        drop(file);
+        fs::rename(&temporary, location(root, generation))
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_at(
+        root: &Path,
+        generation: &str,
+        manifest_sha256: &str,
+        expected: &[Artifact],
+        now: SystemTime,
+    ) -> ReceiptHints {
+        load_checked(root, generation, manifest_sha256, expected, now).unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn plain_relative_for_test(path: &str) -> bool {
+        plain_relative(path)
+    }
+}
+
+/// Without Unix stamps there is nothing to record or trust.
+#[cfg(not(unix))]
+mod digest_receipt {
+    use std::path::Path;
+
+    use super::{Artifact, Observed, ReceiptHints};
+
+    pub(super) fn load(_: &Path, _: &str, _: &str, _: &[Artifact]) -> ReceiptHints {
+        ReceiptHints::new()
+    }
+
+    pub(super) fn write(_: &Path, _: &str, _: &str, _: &[Observed]) {}
+}
+
+impl CompleteGenerationStore {
+    /// Admission's whole-bundle check of the sealed generation `id` at `path`
+    /// against its sealed inventory `expected`. With `receipts` (switch C2) a
+    /// digest receipt may stand in for reading files whose stamps it vouches
+    /// for (see `digest_receipt` for the invariant), and a successful check
+    /// that had to read anything records a fresh receipt. Returns whether
+    /// every file matches, and how many files the receipt served.
+    fn admit_inventory(
+        &self,
+        cx: &Cx,
+        id: &str,
+        manifest_sha256: &str,
+        path: &Path,
+        expected: &[Artifact],
+        receipts: bool,
+    ) -> SearchResult<(bool, usize)> {
+        if !receipts {
+            return Ok((inventory(cx, path, true)? == expected, 0));
+        }
+        let hints = digest_receipt::load(&self.root, id, manifest_sha256, expected);
+        let observed = observed_inventory(cx, path, true, &hints)?;
+        let served = observed
+            .iter()
+            .filter(|(artifact, stamp)| {
+                hints
+                    .get(&artifact.path)
+                    .is_some_and(|(vouched, _)| Some(*vouched) == *stamp)
+            })
+            .count();
+        let matches = same_artifacts(&observed, expected);
+        // Every profile records, ReadOnlyUnanchored included: `fsfs search`
+        // admits under it (and already writes `explain/` and `query_cache/`
+        // beside the generations). A receipt is a cache, not publication,
+        // repair, rollback or collection; an unwritable root only skips it.
+        if matches && served < observed.len() {
+            digest_receipt::write(&self.root, id, manifest_sha256, &observed);
+        }
+        Ok((matches, served))
     }
 }
 
@@ -2901,6 +3296,331 @@ mod tests {
         assert!(!stamp(1_800_000_000, 0).settled_before(coarse + Duration::from_secs(1)));
         assert!(stamp(1_800_000_000, 0).settled_before(coarse + Duration::from_secs(3)));
         assert!(!stamp(-1, 0).settled_before(SystemTime::now()));
+    }
+
+    /// Longer than `digest_memo`'s fine-grained settling margin (100 ms).
+    #[cfg(unix)]
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+    #[cfg(unix)]
+    fn sealed_files(generation: &PublishedGeneration) -> Vec<Artifact> {
+        let bytes = fs::read(generation.path().join(COMPLETE_GENERATION_MANIFEST)).unwrap();
+        serde_json::from_slice::<BundleManifest>(&bytes)
+            .unwrap()
+            .files
+    }
+
+    /// (matches, files served by the receipt)
+    #[cfg(unix)]
+    fn admit_c2(
+        store: &CompleteGenerationStore,
+        cx: &Cx,
+        generation: &PublishedGeneration,
+        receipts: bool,
+    ) -> (bool, usize) {
+        store
+            .admit_inventory(
+                cx,
+                generation.id(),
+                generation.manifest_sha256(),
+                generation.path(),
+                &sealed_files(generation),
+                receipts,
+            )
+            .unwrap()
+    }
+
+    /// A store with one published generation whose files are settled, and
+    /// whose receipt a switch-on admission has written.
+    #[cfg(unix)]
+    fn receipted_store(
+        cx: &Cx,
+        root: &Path,
+    ) -> (CompleteGenerationStore, PublishedGeneration, usize) {
+        let store = CompleteGenerationStore::create(cx, root).unwrap();
+        let generation = publish(&store, cx, "v1");
+        let files = sealed_files(&generation).len();
+        std::thread::sleep(SETTLE);
+        assert_eq!(admit_c2(&store, cx, &generation, true), (true, 0));
+        assert!(digest_receipt::location(root, generation.id()).is_file());
+        (store, generation, files)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c2_matching_receipt_serves_every_file_and_switch_off_ignores_it() {
+        run_test_with_cx(|cx| async move {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let store = CompleteGenerationStore::create(&cx, &root).unwrap();
+            let generation = publish(&store, &cx, "v1");
+            let files = sealed_files(&generation).len();
+            std::thread::sleep(SETTLE);
+            // Switch off: nothing read from or written to the receipts folder.
+            assert_eq!(admit_c2(&store, &cx, &generation, false), (true, 0));
+            assert!(!root.join(digest_receipt::FOLDER).exists());
+            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, 0));
+            let receipt = digest_receipt::location(&root, generation.id());
+            let written = fs::read(&receipt).unwrap();
+            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files));
+            assert_eq!(
+                fs::read(&receipt).unwrap(),
+                written,
+                "a fully served admission does not rewrite its receipt"
+            );
+            assert_eq!(admit_c2(&store, &cx, &generation, false), (true, 0));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c2_unwritable_store_root_admits_without_a_receipt() {
+        use std::os::unix::fs::PermissionsExt;
+        run_test_with_cx(|cx| async move {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let store = CompleteGenerationStore::create(&cx, &root).unwrap();
+            let generation = publish(&store, &cx, "v1");
+            std::thread::sleep(SETTLE);
+            let writable = fs::metadata(&root).unwrap().permissions();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            let admitted = admit_c2(&store, &cx, &generation, true);
+            fs::set_permissions(&root, writable).unwrap();
+            assert_eq!(admitted, (true, 0));
+            assert!(!root.join(digest_receipt::FOLDER).exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c2_hint_is_used_without_reading_only_under_its_exact_settled_stamp() {
+        run_test_with_cx(|cx| async move {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("artifact");
+            fs::write(&path, b"abc").unwrap();
+            std::thread::sleep(SETTLE);
+            let stamp = digest_memo::Stamp::of(&fs::metadata(&path).unwrap());
+            // A digest the bytes do not have: returning it proves no read.
+            let vouched = "f".repeat(64);
+            assert_eq!(
+                hash_file_observed(&cx, &path, Some(&(stamp, vouched.clone()))).unwrap(),
+                (3, vouched.clone(), Some(stamp))
+            );
+            // The hit serves this process's memo exactly as a read would, so a
+            // later plain pass (retention re-verifying the generation) is
+            // served too: `hash_file` returns the hint's digest unread.
+            assert_eq!(hash_file(&cx, &path).unwrap(), (3, vouched.clone()));
+            // Rewritten (new ctime): neither the old hint nor the memo entry
+            // it made applies, so the bytes are read.
+            fs::write(&path, b"abc").unwrap();
+            std::thread::sleep(SETTLE);
+            let (bytes, sha256, _) =
+                hash_file_observed(&cx, &path, Some(&(stamp, vouched.clone()))).unwrap();
+            assert_eq!((bytes, sha256), (3, digest(b"abc")));
+            let mut other = digest_memo::Stamp::of(&fs::metadata(&path).unwrap());
+            other.changed.1 = other.changed.1.wrapping_add(1);
+            let (bytes, sha256, _) =
+                hash_file_observed(&cx, &path, Some(&(other, vouched.clone()))).unwrap();
+            assert_eq!((bytes, sha256), (3, digest(b"abc")));
+
+            // A file changed within the settling margin is hashed, and its
+            // stamp is not recordable.
+            let abc = digest(b"abc");
+            assert_eq!(
+                sha256_from_hex(&abc).map(|raw| ContentHasher::to_hex(&raw)),
+                Some(abc.clone())
+            );
+            assert_eq!(sha256_from_hex(&abc.to_uppercase()), None);
+            assert_eq!(sha256_from_hex(&abc[1..]), None);
+
+            // (Checked only when this host got there well inside the margin.)
+            let fresh = directory.path().join("fresh");
+            let written = std::time::Instant::now();
+            fs::write(&fresh, b"xyz").unwrap();
+            let stamp = digest_memo::Stamp::of(&fs::metadata(&fresh).unwrap());
+            let observed = hash_file_observed(&cx, &fresh, Some(&(stamp, vouched))).unwrap();
+            if written.elapsed() < std::time::Duration::from_millis(50) {
+                assert_eq!(observed, (3, digest(b"xyz"), None));
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c2_changed_stamps_are_rehashed_and_tampering_fails_admission_as_without_receipt() {
+        run_test_with_cx(|cx| async move {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let (store, generation, files) = receipted_store(&cx, &root);
+            // Same bytes rewritten: a new ctime, so re-hashed, still admitted.
+            let target = generation.path().join("content.txt");
+            fs::write(&target, "v1").unwrap();
+            std::thread::sleep(SETTLE);
+            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files - 1));
+            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files));
+
+            // Same length, new bytes, and the old mtime restored: ctime still
+            // moves, so the receipt never vouches for the tampered file.
+            let modified = fs::metadata(&target).unwrap().modified().unwrap();
+            let file = OpenOptions::new().write(true).open(&target).unwrap();
+            (&file).write_all(b"v9").unwrap();
+            file.set_modified(modified).unwrap();
+            drop(file);
+            std::thread::sleep(SETTLE);
+            assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), modified);
+            assert_eq!(admit_c2(&store, &cx, &generation, true), (false, files - 1));
+            assert_eq!(admit_c2(&store, &cx, &generation, false), (false, 0));
+            assert!(
+                store
+                    .open_retained(&cx, generation.id(), generation.manifest_sha256())
+                    .is_err()
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c2_defective_receipts_are_ignored_and_every_file_is_hashed() {
+        run_test_with_cx(|cx| async move {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let (store, generation, files) = receipted_store(&cx, &root);
+            let receipt = digest_receipt::location(&root, generation.id());
+            let good = fs::read(&receipt).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&good).unwrap();
+            let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
+                let mut copy = value.clone();
+                edit(&mut copy);
+                serde_json::to_vec(&copy).unwrap()
+            };
+            let whole: Vec<(&str, Vec<u8>)> = vec![
+                ("truncated", good[..good.len() / 2].to_vec()),
+                ("empty", Vec::new()),
+                ("garbage", b"\x00\xffnot a receipt".to_vec()),
+                (
+                    "other generation id",
+                    edited(&|v| v["generation"] = "0".repeat(60).into()),
+                ),
+                (
+                    "other inventory digest",
+                    edited(&|v| v["manifest_sha256"] = "0".repeat(64).into()),
+                ),
+                ("wrong magic", edited(&|v| v["magic"] = "FSFS-OTHER".into())),
+                ("newer version", edited(&|v| v["schema_version"] = 2.into())),
+                ("unknown field", edited(&|v| v["extra"] = 1.into())),
+            ];
+            for (case, bytes) in whole {
+                fs::write(&receipt, &bytes).unwrap();
+                assert_eq!(
+                    admit_c2(&store, &cx, &generation, true),
+                    (true, 0),
+                    "{case}"
+                );
+            }
+            let entry_cases: Vec<(&str, Vec<u8>)> = vec![
+                (
+                    "parent path",
+                    edited(&|v| v["entries"][0]["path"] = "../content.txt".into()),
+                ),
+                (
+                    "absolute path",
+                    edited(&|v| v["entries"][0]["path"] = "/content.txt".into()),
+                ),
+                (
+                    "digest the inventory does not expect",
+                    edited(&|v| v["entries"][0]["sha256"] = digest(b"other").into()),
+                ),
+                (
+                    "other length",
+                    edited(&|v| v["entries"][0]["bytes"] = 99.into()),
+                ),
+            ];
+            for (case, bytes) in entry_cases {
+                fs::write(&receipt, &bytes).unwrap();
+                assert_eq!(
+                    admit_c2(&store, &cx, &generation, true),
+                    (true, files - 1),
+                    "{case}"
+                );
+            }
+
+            // Another generation's receipt under this generation's name.
+            let second = publish(&store, &cx, "v2");
+            std::thread::sleep(SETTLE);
+            fs::write(digest_receipt::location(&root, second.id()), &good).unwrap();
+            assert_eq!(admit_c2(&store, &cx, &second, true), (true, 0));
+            assert_eq!(admit_c2(&store, &cx, &second, true), (true, files));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c2_receipt_entries_are_honored_only_once_settled() {
+        run_test_with_cx(|cx| async move {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let store = CompleteGenerationStore::create(&cx, &root).unwrap();
+            let generation = publish(&store, &cx, "v1");
+            let expected = sealed_files(&generation);
+            // Recorded with stamps not yet settled (no writer does this).
+            let observed: Vec<Observed> = expected
+                .iter()
+                .map(|artifact| {
+                    let path = generation.path().join(&artifact.path);
+                    let stamp = digest_memo::Stamp::of(&fs::metadata(path).unwrap());
+                    (
+                        Artifact {
+                            path: artifact.path.clone(),
+                            bytes: artifact.bytes,
+                            sha256: artifact.sha256.clone(),
+                        },
+                        Some(stamp),
+                    )
+                })
+                .collect();
+            digest_receipt::write(
+                &root,
+                generation.id(),
+                generation.manifest_sha256(),
+                &observed,
+            );
+            // "Now" as the last file's change time, so a slow host cannot let
+            // the margin pass before the first load.
+            let now = observed
+                .iter()
+                .filter_map(|(_, stamp)| stamp.map(|stamp| stamp.changed))
+                .max()
+                .map(|(seconds, nanos)| {
+                    UNIX_EPOCH
+                        + std::time::Duration::new(
+                            u64::try_from(seconds).unwrap(),
+                            u32::try_from(nanos).unwrap(),
+                        )
+                })
+                .unwrap();
+            let load = |at| {
+                digest_receipt::load_at(
+                    &root,
+                    generation.id(),
+                    generation.manifest_sha256(),
+                    &expected,
+                    at,
+                )
+                .len()
+            };
+            assert_eq!(load(now), 0);
+            assert_eq!(
+                load(now + std::time::Duration::from_secs(1)),
+                expected.len()
+            );
+
+            for path in ["a", "a/b", "lexical/quill-v1/MANIFEST"] {
+                assert!(digest_receipt::plain_relative_for_test(path), "{path}");
+            }
+            for path in ["", "/a", "a/../b", "..", "./a", "a//b", "a/", "a\\b"] {
+                assert!(!digest_receipt::plain_relative_for_test(path), "{path}");
+            }
+        });
     }
 
     fn write_bundle(path: &Path, value: &str) {
