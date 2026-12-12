@@ -1162,6 +1162,8 @@ struct CopyStats {
     bytes: u64,
     /// Quill segments shared with the predecessor rather than copied.
     linked: usize,
+    /// Files left out because the mutation re-encodes them (`C1b`).
+    skipped: usize,
     /// Each copied file's destination path, length and SHA-256 of the bytes
     /// read from the source.
     copied: Vec<(PathBuf, u64, [u8; 32])>,
@@ -1246,6 +1248,87 @@ pub(super) fn copy_selected_generation(
     store: &CompleteGenerationStore,
     destination: &Path,
 ) -> SearchResult<PublishedGeneration> {
+    copy_selected_generation_except(cx, runtime, store, destination, &Rewritten::NONE)
+}
+
+/// Generation-relative paths a mutation's copy treats specially because the
+/// mutation rewrites them before its seal (experiment `C1b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Rewritten {
+    /// Not copied at all: regenerated in full from the candidate's bytes.
+    pub(super) skip: &'static [&'static str],
+    /// Cloned (whatever `C1a` says) instead of byte-copied.
+    pub(super) clone: &'static [&'static str],
+}
+
+impl Rewritten {
+    /// Copy everything, as head does.
+    pub(super) const NONE: Self = Self {
+        skip: &[],
+        clone: &[],
+    };
+}
+
+/// The vector tiers' `RaptorQ` repair sidecars. Every mutation that copies a
+/// generation (delete, append-batch, compact) calls
+/// `protect_vector_generations` after its vector step and before its seal,
+/// and that re-encodes each present tier's sidecar in full from the
+/// candidate's bytes, so a copied sidecar is only ever overwritten or, when
+/// the tier was rewritten, invalidated first. Not copying it also means no
+/// stale repair symbol can exist in the candidate to resurrect a deleted row.
+/// `restore_unrewritten_sidecars` covers the one exception (protection failed).
+static C1B_SKIPPED_SIDECARS: [&str; 2] = ["vector/index.fsvi.fec", "vector/quality.fsvi.fec"];
+static C1B_CLONED_TIERS: [&str; 2] = [FSFS_VECTOR_INDEX_FILE, FSFS_VECTOR_QUALITY_INDEX_FILE];
+
+/// Experiment `C1b` (`FSFS_EXP_C1B=1`): what a mutation's copy may leave out.
+/// The single place the switch decision becomes a copy plan; unit tests call
+/// it both ways without touching the process environment.
+pub(super) fn rewritten_by_mutation(enabled: bool) -> Rewritten {
+    if enabled {
+        Rewritten {
+            skip: &C1B_SKIPPED_SIDECARS,
+            clone: &C1B_CLONED_TIERS,
+        }
+    } else {
+        Rewritten::NONE
+    }
+}
+
+/// Absolute candidate targets of a [`Rewritten`] plan.
+#[derive(Debug, Default)]
+struct CopyPlan {
+    skip: Vec<PathBuf>,
+    clone: Vec<PathBuf>,
+}
+
+impl CopyPlan {
+    fn new(destination: &Path, rewritten: &Rewritten) -> Self {
+        Self {
+            skip: rewritten
+                .skip
+                .iter()
+                .map(|path| destination.join(path))
+                .collect(),
+            clone: rewritten
+                .clone
+                .iter()
+                .map(|path| destination.join(path))
+                .collect(),
+        }
+    }
+}
+
+/// [`copy_selected_generation`] that leaves out or clones the files a
+/// mutation is about to rewrite. A caller passing a non-empty `skip` must call
+/// [`restore_unrewritten_sidecars`] after protecting the candidate and before
+/// sealing it.
+pub(super) fn copy_selected_generation_except(
+    cx: &Cx,
+    runtime: &FsfsRuntime,
+    store: &CompleteGenerationStore,
+    destination: &Path,
+    rewritten: &Rewritten,
+) -> SearchResult<PublishedGeneration> {
     let _stage = frankensearch_core::exp::stage("copy_candidate");
     retained_search_checkpoint(cx)?;
     let predecessor = store.active(cx)?.ok_or_else(|| {
@@ -1277,7 +1360,8 @@ pub(super) fn copy_selected_generation(
         ));
     }
     let mut stats = CopyStats::default();
-    copy_tree(cx, predecessor.path(), destination, 0, &mut stats)?;
+    let plan = CopyPlan::new(destination, rewritten);
+    copy_tree_with(cx, predecessor.path(), destination, 0, &mut stats, &plan)?;
     stats.confirm(cx, store, &predecessor, destination)?;
     sentinel.index_root = destination.display().to_string();
     runtime.write_index_sentinel(destination, &sentinel)?;
@@ -1287,9 +1371,87 @@ pub(super) fn copy_selected_generation(
         copied_files = stats.files,
         copied_bytes = stats.bytes,
         linked_segments = stats.linked,
+        skipped_rewritten = stats.skipped,
         "copied complete generation for isolated mutation"
     );
     Ok(predecessor)
+}
+
+/// `C1b` fallback, called after `protect_vector_generations`: a skipped
+/// sidecar the candidate still lacks (protection failed, or the predecessor
+/// held one without its tier) is copied from the predecessor exactly when the
+/// switch-off copy would still hold it, which is when nothing rewrote or
+/// tombstoned the tier: its bytes equal the predecessor's (or both are
+/// absent). Any write to a tier removes its sidecar first, so a tier whose
+/// bytes changed never gets the old repair symbols back.
+pub(super) fn restore_unrewritten_sidecars(
+    cx: &Cx,
+    store: &CompleteGenerationStore,
+    predecessor: &PublishedGeneration,
+    destination: &Path,
+    rewritten: &Rewritten,
+) -> SearchResult<()> {
+    let mut stats = CopyStats::default();
+    for sidecar in rewritten.skip {
+        retained_search_checkpoint(cx)?;
+        let (source, target) = (predecessor.path().join(sidecar), destination.join(sidecar));
+        if regular_file_len(&target)?.is_some() || regular_file_len(&source)?.is_none() {
+            continue;
+        }
+        let tier = sidecar
+            .strip_suffix(".fec")
+            .ok_or_else(|| reuse_error("skipped sidecar has no tier"))?;
+        if !same_bytes(cx, &predecessor.path().join(tier), &destination.join(tier))? {
+            continue;
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| reuse_error("skipped sidecar has no parent"))?;
+        fs::create_dir_all(parent)?;
+        copy_file_with(cx, &source, &target, &mut stats, None)?;
+        File::open(parent)?.sync_all()?;
+        tracing::warn!(
+            sidecar = %target.display(),
+            "unchanged vector tier was not re-protected; kept the predecessor's sidecar"
+        );
+    }
+    if !stats.copied.is_empty() {
+        stats.confirm(cx, store, predecessor, destination)?;
+    }
+    Ok(())
+}
+
+/// The length of a regular file, `None` when absent.
+fn regular_file_len(path: &Path) -> SearchResult<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(Some(metadata.len())),
+        Ok(_) => Err(reuse_error("expected a regular file")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether two optional regular files hold the same bytes (both absent counts).
+fn same_bytes(cx: &Cx, left: &Path, right: &Path) -> SearchResult<bool> {
+    match (regular_file_len(left)?, regular_file_len(right)?) {
+        (None, None) => return Ok(true),
+        (Some(a), Some(b)) if a == b => {}
+        _ => return Ok(false),
+    }
+    let (mut left, mut right) = (open_regular(left)?, open_regular(right)?);
+    let mut a = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut b = vec![0_u8; 64 * 1024].into_boxed_slice();
+    loop {
+        retained_search_checkpoint(cx)?;
+        let count = left.read(&mut a)?;
+        if count == 0 {
+            return Ok(right.read(&mut b[..1])? == 0);
+        }
+        right.read_exact(&mut b[..count])?;
+        if a[..count] != b[..count] {
+            return Ok(false);
+        }
+    }
 }
 
 /// Must be called while the caller owns `store.begin()` and before opening any
@@ -1541,6 +1703,17 @@ fn copy_tree(
     depth: usize,
     stats: &mut CopyStats,
 ) -> SearchResult<()> {
+    copy_tree_with(cx, source, destination, depth, stats, &CopyPlan::default())
+}
+
+fn copy_tree_with(
+    cx: &Cx,
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    stats: &mut CopyStats,
+    plan: &CopyPlan,
+) -> SearchResult<()> {
     retained_search_checkpoint(cx)?;
     if depth > MAX_COPY_DEPTH || !fs::symlink_metadata(source)?.file_type().is_dir() {
         return Err(reuse_error(
@@ -1578,7 +1751,11 @@ fn copy_tree(
         let target = destination.join(&name);
         if file_type.is_dir() {
             fs::create_dir(&target)?;
-            copy_tree(cx, &entry.path(), &target, depth + 1, stats)?;
+            copy_tree_with(cx, &entry.path(), &target, depth + 1, stats, plan)?;
+        } else if plan.skip.contains(&target) {
+            stats.skipped += 1;
+        } else if plan.clone.contains(&target) {
+            copy_file_with(cx, &entry.path(), &target, stats, Some(clone_file))?;
         } else {
             copy_file(cx, &entry.path(), &target, stats)?;
         }
@@ -2060,6 +2237,142 @@ mod copy_tests {
         let parent = tempfile::tempdir().unwrap();
         let (_, by_bytes, by_clone) = copy_both_ways(parent.path(), failing_clone);
         assert_eq!((by_clone.1, by_clone.2), (by_bytes.1, by_bytes.2));
+    }
+
+    #[test]
+    fn c1b_switch_decides_the_copy_plan() {
+        assert_eq!(rewritten_by_mutation(false), Rewritten::NONE);
+        let on = rewritten_by_mutation(true);
+        assert_eq!(
+            on.clone,
+            [FSFS_VECTOR_INDEX_FILE, FSFS_VECTOR_QUALITY_INDEX_FILE]
+        );
+        // Exactly the protector's sidecar of each tier, nothing else.
+        let sidecars = on
+            .clone
+            .iter()
+            .map(|tier| super::super::FsviProtector::sidecar_path(Path::new(tier)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            on.skip.iter().map(PathBuf::from).collect::<Vec<_>>(),
+            sidecars
+        );
+    }
+
+    #[test]
+    fn c1b_copy_skips_tier_sidecars_and_clones_tiers_only_when_enabled() {
+        const NAMES: [&str; 6] = [
+            "vector/index.fsvi",
+            "vector/index.fsvi.fec",
+            "vector/quality.fsvi",
+            "vector/quality.fsvi.fec",
+            "vector/index.fsvi.wal",
+            "lexical.bin",
+        ];
+        for enabled in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let (source, destination) = inventory_fixture(parent.path(), &NAMES);
+            let plan = CopyPlan::new(&destination, &rewritten_by_mutation(enabled));
+            let mut stats = CopyStats::default();
+            run_test_with_cx(|cx| {
+                let (source, destination, plan, stats) = (&source, &destination, &plan, &mut stats);
+                async move { copy_tree_with(&cx, source, destination, 0, stats, plan).unwrap() }
+            });
+            for name in NAMES {
+                let skipped = enabled && C1B_SKIPPED_SIDECARS.contains(&name);
+                let target = destination.join(name);
+                assert_eq!(target.exists(), !skipped, "{name} enabled={enabled}");
+                if !skipped {
+                    assert_eq!(fs::read(&target).unwrap(), name.as_bytes());
+                    let (original, copy) = (
+                        fs::metadata(source.join(name)).unwrap(),
+                        fs::metadata(&target).unwrap(),
+                    );
+                    assert_ne!(original.ino(), copy.ino());
+                    assert_eq!(copy.nlink(), 1);
+                }
+            }
+            assert_eq!(stats.skipped, if enabled { 2 } else { 0 });
+            assert_eq!(stats.files, if enabled { 4 } else { 6 });
+            assert_eq!(stats.copied.len(), stats.files);
+        }
+    }
+
+    #[test]
+    fn c1b_restores_a_skipped_sidecar_only_for_an_unchanged_unprotected_tier() {
+        run_test_with_cx(|cx| async move {
+            let parent = tempfile::tempdir().unwrap();
+            let store = CompleteGenerationStore::create(&cx, &parent.path().join("store")).unwrap();
+            let first = store.begin(&cx).unwrap();
+            fs::create_dir(first.path().join("vector")).unwrap();
+            fs::write(first.path().join(FSFS_VECTOR_INDEX_FILE), b"tier bytes").unwrap();
+            fs::write(first.path().join(C1B_SKIPPED_SIDECARS[0]), b"old symbols").unwrap();
+            let crate::generation_store::GenerationPublication::Durable(predecessor) =
+                first.publish(&cx, |_, _| Ok(())).unwrap()
+            else {
+                panic!("fixture publication must be durable"); // ubs:ignore — cfg(test) assertion.
+            };
+            let on = rewritten_by_mutation(true);
+            let candidate = |name: &str, tier: Option<&[u8]>, sidecar: Option<&[u8]>| {
+                let root = parent.path().join(name);
+                fs::create_dir_all(root.join("vector")).unwrap();
+                if let Some(bytes) = tier {
+                    fs::write(root.join(FSFS_VECTOR_INDEX_FILE), bytes).unwrap();
+                }
+                if let Some(bytes) = sidecar {
+                    fs::write(root.join(C1B_SKIPPED_SIDECARS[0]), bytes).unwrap();
+                }
+                root
+            };
+            let sidecar = |root: &Path| fs::read(root.join(C1B_SKIPPED_SIDECARS[0])).ok();
+            let restore = |root: &Path, rewritten: &Rewritten| {
+                restore_unrewritten_sidecars(&cx, &store, &predecessor, root, rewritten).unwrap();
+            };
+
+            // Unchanged tier, protection left no sidecar: the switch-off copy
+            // would still hold the predecessor's, so it is restored.
+            let unchanged = candidate("unchanged", Some(b"tier bytes"), None);
+            restore(&unchanged, &on);
+            assert_eq!(sidecar(&unchanged).as_deref(), Some(&b"old symbols"[..]));
+            assert!(!unchanged.join(C1B_SKIPPED_SIDECARS[1]).exists());
+
+            // A rewritten or tombstoned tier never gets the old symbols back.
+            let changed = candidate("changed", Some(b"tier bytez"), None);
+            restore(&changed, &on);
+            assert_eq!(sidecar(&changed), None);
+
+            // A sidecar the protector wrote is kept as written.
+            let fresh = candidate("fresh", Some(b"tier bytez"), Some(b"new symbols"));
+            restore(&fresh, &on);
+            assert_eq!(sidecar(&fresh).as_deref(), Some(&b"new symbols"[..]));
+
+            // Switch off: nothing was skipped, so nothing is restored.
+            let off = candidate("off", Some(b"tier bytes"), None);
+            restore(&off, &Rewritten::NONE);
+            assert_eq!(sidecar(&off), None);
+        });
+    }
+
+    #[test]
+    fn c1b_same_bytes_compares_content_and_absence() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = |name: &str| parent.path().join(name);
+        fs::write(path("a"), vec![7_u8; 200_000]).unwrap();
+        fs::write(path("b"), vec![7_u8; 200_000]).unwrap();
+        let mut changed = vec![7_u8; 200_000];
+        changed[150_000] = 8;
+        fs::write(path("c"), changed).unwrap();
+        fs::write(path("d"), vec![7_u8; 10]).unwrap();
+        run_test_with_cx(|cx| {
+            let path = &path;
+            async move {
+                assert!(same_bytes(&cx, &path("a"), &path("b")).unwrap());
+                assert!(!same_bytes(&cx, &path("a"), &path("c")).unwrap());
+                assert!(!same_bytes(&cx, &path("a"), &path("d")).unwrap());
+                assert!(!same_bytes(&cx, &path("a"), &path("absent")).unwrap());
+                assert!(same_bytes(&cx, &path("absent"), &path("missing")).unwrap());
+            }
+        });
     }
 
     #[test]

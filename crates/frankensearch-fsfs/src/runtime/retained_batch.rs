@@ -726,8 +726,16 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        if retained_reuse::copy_selected_generation(cx, &candidate, &store, build.path())?
-            != predecessor
+        let rewritten = retained_reuse::rewritten_by_mutation(frankensearch_core::exp::enabled(
+            frankensearch_core::exp::Switch::C1b,
+        ));
+        if retained_reuse::copy_selected_generation_except(
+            cx,
+            &candidate,
+            &store,
+            build.path(),
+            &rewritten,
+        )? != predecessor
         {
             return Err(invalid(
                 "selected predecessor changed while copying the batch base",
@@ -1039,6 +1047,13 @@ impl FsfsRuntime {
                 sentinel.reason_codes.push(reason);
             }
         }
+        retained_reuse::restore_unrewritten_sidecars(
+            cx,
+            &store,
+            &predecessor,
+            build.path(),
+            &rewritten,
+        )?;
         candidate.write_index_sentinel(build.path(), &sentinel)?;
         lease.fence("retained batch candidate complete")?;
         drop(lease);
