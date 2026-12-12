@@ -1286,3 +1286,181 @@ fn b3a_mapped_matrix_matches_switch_off() {
     // vector tier bytes and the ranked hits must equal the switch-off run's.
     mutations_match_switch_off(&fixture, "b3a", &["FSFS_EXP_B3A"]);
 }
+
+/// Full-flush counts (`syncs`) of the copy and seal stages of one delete of
+/// `alpha.md` on a copy of `base`, with `switches`.
+fn delete_flushes(fixture: &Fixture, base: &Path, tag: &str, switches: &[&str]) -> (u64, u64) {
+    let folder = fixture.directory.path();
+    if fixture.store.exists() {
+        fs::rename(&fixture.store, folder.join(format!("{tag}-aside"))).expect("set aside");
+    }
+    copy_dir(base, &fixture.store);
+    let timing = folder.join(format!("timing-{tag}.jsonl"));
+    let mut child = fixture.command("delete", &["alpha.md"]);
+    child.env(TIMING_ENV, &timing);
+    for switch in switches {
+        child.env(switch, "1");
+    }
+    assert_eq!(
+        json_output(&execute(&mut child))["data"]["deleted"],
+        1,
+        "{tag}"
+    );
+    let syncs = |stage: &str| -> u64 {
+        stage_lines(&timing, stage)
+            .iter()
+            .map(|line| line["syncs"].as_u64().expect("syncs"))
+            .sum()
+    };
+    (syncs("copy_candidate"), syncs("seal_flush"))
+}
+
+#[test]
+fn c3_seal_ends_with_one_full_flush_and_round_trips_without_the_switch() {
+    let fixture = Fixture::lexical_store();
+    let base = fixture.directory.path().join("c3-base");
+    copy_dir(&fixture.store, &base);
+    let off = delete_flushes(&fixture, &base, "c3-off", &[]);
+    let on = delete_flushes(&fixture, &base, "c3-on", &["FSFS_EXP_C3"]);
+    eprintln!("C3 full flushes (copy_candidate, seal_flush): off {off:?}, on {on:?}");
+    assert!(off.0 > 0 && off.1 > 1, "switch-off flushes {off:?}");
+    assert_eq!(
+        on,
+        (0, 1),
+        "C3 must leave exactly the seal's final full flush"
+    );
+    // The C3 store opens, verifies and accepts mutations with nothing set.
+    assert_eq!(
+        fixture.hit_names(&[]),
+        ["beta.md", "gamma.md"],
+        "switch-off reader of the C3 generation"
+    );
+    let deleted = execute(&mut fixture.command("delete", &["beta.md"]));
+    assert_eq!(json_output(&deleted)["data"]["deleted"], 1);
+    fixture.mutate(
+        "append-batch",
+        &[],
+        b"{\"id\":\"omega.md\",\"text\":\"sharedtoken omega document\"}\n",
+        &[],
+    );
+    assert_eq!(fixture.hit_names(&[]), ["gamma.md", "omega.md"]);
+}
+
+/// Outcome of one killed mutation, judged by a switch-off process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum KillOutcome {
+    /// The store still selects the generation the delete started from.
+    Old,
+    /// The store selects the delete's generation.
+    New,
+}
+
+/// Seeded `[0, 1)` sequence (a 64-bit LCG), so a failing delay replays.
+fn unit_sequence(seed: u64) -> impl Iterator<Item = f64> {
+    let mut state = seed;
+    std::iter::repeat_with(move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        #[allow(clippy::cast_precision_loss)]
+        let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+        unit
+    })
+}
+
+/// Kill `fsfs delete alpha.md` (run with `switches`) with SIGKILL at `kills`
+/// delays spread over its duration, each on a fresh copy of the store; after
+/// each kill a switch-off process must find the old or the new generation,
+/// search it, and append to it. Returns (delay ms, outcome) per kill.
+fn kill_loop(
+    fixture: &Fixture,
+    switches: &[&str],
+    kills: u32,
+    seed: u64,
+) -> Vec<(u128, KillOutcome)> {
+    let folder = fixture.directory.path().to_path_buf();
+    let base = folder.join("kill-base");
+    copy_dir(&fixture.store, &base);
+    let old_generation = fixture.current_generation();
+    let spawn = || {
+        let mut child = fixture.command("delete", &["alpha.md"]);
+        for switch in switches {
+            child.env(switch, "1");
+        }
+        child
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fsfs delete")
+    };
+    // The duration of an uninterrupted run sets the spread of the delays.
+    fs::rename(&fixture.store, folder.join("kill-indexed")).expect("set aside");
+    copy_dir(&base, &fixture.store);
+    let started = Instant::now();
+    assert!(spawn().wait().expect("wait").success());
+    let duration = started.elapsed();
+    let mut outcomes = Vec::new();
+    let mut units = unit_sequence(seed);
+    for kill in 0..kills {
+        fs::rename(&fixture.store, folder.join(format!("kill-{kill}-before"))).expect("aside");
+        copy_dir(&base, &fixture.store);
+        // Stratified: kill `k` lands in the k-th of `kills` equal slices of
+        // 1.1 x the uninterrupted duration, at a seeded point inside it.
+        let fraction = (f64::from(kill) + units.next().expect("unit")) / f64::from(kills);
+        let delay = duration.mul_f64(1.1 * fraction);
+        let mut child = spawn();
+        std::thread::sleep(delay);
+        let _ = child.kill();
+        let _ = child.wait();
+        let selected = fixture.current_generation();
+        let outcome = if selected == old_generation {
+            KillOutcome::Old
+        } else {
+            KillOutcome::New
+        };
+        let expected: &[&str] = match outcome {
+            KillOutcome::Old => &["alpha.md", "beta.md", "gamma.md"],
+            KillOutcome::New => &["beta.md", "gamma.md"],
+        };
+        assert_eq!(
+            fixture.hit_names(&[]),
+            expected,
+            "kill {kill} after {delay:?}: {outcome:?}"
+        );
+        let appended = fixture.mutate(
+            "append-batch",
+            &[],
+            b"{\"id\":\"omega.md\",\"text\":\"sharedtoken omega document\"}\n",
+            &[],
+        );
+        assert!(appended.exists(), "kill {kill}");
+        let mut after: Vec<&str> = expected.to_vec();
+        after.push("omega.md");
+        after.sort_unstable();
+        assert_eq!(
+            fixture.hit_names(&[]),
+            after,
+            "kill {kill} then a switch-off append"
+        );
+        outcomes.push((delay.as_millis(), outcome));
+    }
+    let old = outcomes
+        .iter()
+        .filter(|(_, o)| *o == KillOutcome::Old)
+        .count();
+    eprintln!(
+        "kill loop {switches:?}: uninterrupted {duration:?}; {} kills: old {old}, new {}; {outcomes:?}",
+        outcomes.len(),
+        outcomes.len() - old
+    );
+    outcomes
+}
+
+#[test]
+#[ignore = "kill loop: spawns and SIGKILLs 24 deletes; run with --include-ignored"]
+fn c3_killed_deletes_leave_the_old_or_the_new_generation() {
+    let fixture = Fixture::lexical_store();
+    let outcomes = kill_loop(&fixture, &["FSFS_EXP_C3"], 24, 0xC3);
+    assert_eq!(outcomes.len(), 24);
+}

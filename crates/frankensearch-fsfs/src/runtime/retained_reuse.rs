@@ -1167,6 +1167,24 @@ struct CopyStats {
     /// Each copied file's destination path, length and SHA-256 of the bytes
     /// read from the source.
     copied: Vec<(PathBuf, u64, [u8; 32])>,
+    /// Experiment C3: flush the copy with plain `fsync(2)`s; the candidate's
+    /// seal plain-fsyncs it again and ends with one full flush.
+    plain_flush: bool,
+}
+
+impl CopyStats {
+    /// Stats for a copy into an unpublished candidate that is sealed before
+    /// it can be selected.
+    fn for_candidate(plain_flush: bool) -> Self {
+        Self {
+            plain_flush,
+            ..Self::default()
+        }
+    }
+
+    fn sync(&self, file: &File) -> std::io::Result<()> {
+        crate::generation_store::sync_candidate_counted(file, self.plain_flush)
+    }
 }
 
 impl CopyStats {
@@ -1374,7 +1392,7 @@ pub(super) fn copy_selected_generation_except(
             "mutation requires an empty, non-symlink candidate directory",
         ));
     }
-    let mut stats = CopyStats::default();
+    let mut stats = CopyStats::for_candidate(crate::generation_store::candidate_plain_flush());
     let plan = CopyPlan::new(destination, rewritten).with_parallel_checks(f1_enabled());
     copy_tree_with(cx, predecessor.path(), destination, 0, &mut stats, &plan)?;
     stats.confirm(cx, store, &predecessor, destination)?;
@@ -1406,7 +1424,7 @@ pub(super) fn restore_unrewritten_sidecars(
     destination: &Path,
     rewritten: &Rewritten,
 ) -> SearchResult<()> {
-    let mut stats = CopyStats::default();
+    let mut stats = CopyStats::for_candidate(crate::generation_store::candidate_plain_flush());
     for sidecar in rewritten.skip {
         retained_search_checkpoint(cx)?;
         let (source, target) = (predecessor.path().join(sidecar), destination.join(sidecar));
@@ -1424,7 +1442,7 @@ pub(super) fn restore_unrewritten_sidecars(
             .ok_or_else(|| reuse_error("skipped sidecar has no parent"))?;
         fs::create_dir_all(parent)?;
         copy_file_with(cx, &source, &target, &mut stats, None)?;
-        File::open(parent)?.sync_all()?;
+        crate::generation_store::sync_candidate(&File::open(parent)?, stats.plain_flush)?;
         tracing::warn!(
             sidecar = %target.display(),
             "unchanged vector tier was not re-protected; kept the predecessor's sidecar"
@@ -1744,8 +1762,7 @@ fn copy_tree_with(
     // first, so the error is the one the serial copy would have returned.
     finish_pending_checks(cx, &mut pending, stats)?;
     copied?;
-    File::open(destination)?.sync_all()?;
-    frankensearch_core::exp::count_sync();
+    stats.sync(&File::open(destination)?)?;
     Ok(())
 }
 
@@ -1890,8 +1907,7 @@ fn finish_pending_checks(
     for (job, result) in jobs.iter().zip(checked) {
         let (output, copied, sha256) = result?;
         if let Some(output) = output {
-            output.sync_all()?;
-            frankensearch_core::exp::count_sync();
+            stats.sync(&output)?;
         }
         record_copied(stats, job.target(), copied, sha256)?;
     }
@@ -1925,7 +1941,7 @@ fn copy_file_deferred(
             return Ok(());
         }
     }
-    let (copied, sha256) = copy_bytes(cx, source, target)?;
+    let (copied, sha256) = copy_bytes(cx, source, target, stats)?;
     pending.push(PendingCheck::ReadBack {
         target: target.to_path_buf(),
         copied,
@@ -2009,14 +2025,19 @@ fn copy_file_with(
             return record_clone(cx, &input, expected, target, stats);
         }
     }
-    let (copied, sha256) = copy_bytes(cx, source, target)?;
+    let (copied, sha256) = copy_bytes(cx, source, target, stats)?;
     verify_copy(cx, target, &sha256)?;
     record_copied(stats, target, copied, sha256)
 }
 
-/// Copy `source` to the new file `target` and sync it. Returns the length
-/// and SHA-256 of the bytes read from the source.
-fn copy_bytes(cx: &Cx, source: &Path, target: &Path) -> SearchResult<(u64, [u8; 32])> {
+/// Copy `source` to the new file `target` and sync it as `stats` says.
+/// Returns the length and SHA-256 of the bytes read from the source.
+fn copy_bytes(
+    cx: &Cx,
+    source: &Path,
+    target: &Path,
+    stats: &CopyStats,
+) -> SearchResult<(u64, [u8; 32])> {
     let mut input = open_regular(source)?;
     let expected = input.metadata()?.len();
     let mut output = OpenOptions::new()
@@ -2050,8 +2071,7 @@ fn copy_bytes(cx: &Cx, source: &Path, target: &Path) -> SearchResult<(u64, [u8; 
             "predecessor artifact changed length during copying",
         ));
     }
-    output.sync_all()?;
-    frankensearch_core::exp::count_sync();
+    stats.sync(&output)?;
     Ok((copied, digest.finalize().into()))
 }
 
@@ -2106,8 +2126,7 @@ fn record_clone(
     stats: &mut CopyStats,
 ) -> SearchResult<()> {
     let (output, copied, sha256) = hash_clone(cx, input, expected, target)?;
-    output.sync_all()?;
-    frankensearch_core::exp::count_sync();
+    stats.sync(&output)?;
     record_copied(stats, target, copied, sha256)
 }
 
