@@ -1588,9 +1588,61 @@ fn copy_tree(
     Ok(())
 }
 
+/// Clones an open regular file into the new path `target`, creating it.
+type CloneFn = fn(&File, &Path) -> std::io::Result<()>;
+
+/// Experiment `C1a` (`FSFS_EXP_C1A=1`): clone non-segment files instead of
+/// copying their bytes. `None` keeps the byte copy alone.
+fn clone_for_copy(enabled: bool) -> Option<CloneFn> {
+    enabled.then_some(clone_file as CloneFn)
+}
+
+/// `fclonefileat(2)`: the new file shares the source's blocks copy-on-write,
+/// so no data is written. It is a new inode with one link, never a hard link.
+/// A source without its owner-write bit is refused, because the clone would
+/// inherit that mode and the candidate's files must stay writable as the
+/// byte copy's are.
+#[cfg(target_vendor = "apple")]
+fn clone_file(source: &File, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if source.metadata()?.permissions().mode() & 0o200 == 0 {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    rustix::fs::fclonefileat(
+        source,
+        rustix::fs::CWD,
+        target,
+        rustix::fs::CloneFlags::empty(),
+    )?;
+    Ok(())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn clone_file(_source: &File, _target: &Path) -> std::io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
 /// Share a Quill segment by hard link, else copy `source` to the new file
 /// `target`, sync it and check the copy against the bytes read.
 fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> SearchResult<()> {
+    copy_file_with(
+        cx,
+        source,
+        target,
+        stats,
+        clone_for_copy(frankensearch_core::exp::enabled(
+            frankensearch_core::exp::Switch::C1a,
+        )),
+    )
+}
+
+fn copy_file_with(
+    cx: &Cx,
+    source: &Path,
+    target: &Path,
+    stats: &mut CopyStats,
+    clone: Option<CloneFn>,
+) -> SearchResult<()> {
     if target.file_name().is_some_and(is_quill_segment_name)
         && fs::hard_link(source, target).is_ok()
     {
@@ -1600,6 +1652,16 @@ fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> Se
         // filesystem without hard links gets the copy.
         stats.linked += 1;
         return Ok(());
+    }
+    if let Some(clone) = clone {
+        let input = open_regular(source)?;
+        let expected = input.metadata()?.len();
+        // Any clone error (another volume, a file system without clones, an
+        // existing target) falls through to the byte copy below. A failed
+        // clone creates no target, so that copy's `create_new` still runs.
+        if clone(&input, target).is_ok() {
+            return record_clone(cx, &input, expected, target, stats);
+        }
     }
     let mut input = open_regular(source)?;
     let expected = input.metadata()?.len();
@@ -1654,6 +1716,53 @@ fn copy_file(cx: &Cx, source: &Path, target: &Path, stats: &mut CopyStats) -> Se
         ));
     }
     stats.copied.push((target.to_path_buf(), copied, sha256));
+    stats.files += 1;
+    stats.bytes = stats
+        .bytes
+        .checked_add(copied)
+        .ok_or_else(|| reuse_error("total copied artifact length overflow"))?;
+    Ok(())
+}
+
+/// Hash the clone once, sync it, and record it exactly as the byte copy
+/// records its file. The digest is of the clone's own bytes, so
+/// `CopyStats::confirm` checks what the candidate holds against the
+/// predecessor's sealed inventory. The kernel writes no data for a clone, so
+/// no bytes are counted as written.
+fn record_clone(
+    cx: &Cx,
+    input: &File,
+    expected: u64,
+    target: &Path,
+    stats: &mut CopyStats,
+) -> SearchResult<()> {
+    let mut output = open_regular(target)?;
+    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut copied = 0_u64;
+    let mut digest = Sha256::new();
+    loop {
+        retained_search_checkpoint(cx)?;
+        let count = output.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        copied = copied
+            .checked_add(count as u64)
+            .ok_or_else(|| reuse_error("copied artifact length overflow"))?;
+        if copied > expected {
+            return Err(reuse_error("predecessor artifact grew during copying"));
+        }
+        digest.update(&buffer[..count]);
+    }
+    frankensearch_core::exp::count_read(copied);
+    if copied != expected || input.metadata()?.len() != expected {
+        return Err(reuse_error(
+            "predecessor artifact changed length during copying",
+        ));
+    }
+    output.sync_all()?;
+    frankensearch_core::exp::count_sync();
+    stats.copied.push((target.to_path_buf(), copied, digest.finalize().into()));
     stats.files += 1;
     stats.bytes = stats
         .bytes
@@ -1870,6 +1979,93 @@ mod copy_tests {
             );
             assert_eq!(stats.entries, usize::MAX);
         });
+    }
+
+    thread_local! {
+        static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn counted_clone(source: &File, target: &Path) -> std::io::Result<()> {
+        clone_file(source, target)?;
+        CLONES.with(|clones| clones.set(clones.get() + 1));
+        Ok(())
+    }
+
+    fn failing_clone(_source: &File, _target: &Path) -> std::io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    /// Copies one file each way into `parent` and returns both stats entries.
+    fn copy_both_ways(
+        parent: &Path,
+        clone: CloneFn,
+    ) -> (PathBuf, (PathBuf, u64, [u8; 32]), (PathBuf, u64, [u8; 32])) {
+        let source = parent.join("source.bin");
+        let bytes: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+        fs::write(&source, &bytes).unwrap();
+        let (bytes_target, clone_target) = (parent.join("bytes.bin"), parent.join("clone.bin"));
+        let (mut by_bytes, mut by_clone) = (CopyStats::default(), CopyStats::default());
+        run_test_with_cx(|cx| {
+            let (source, bytes_target, clone_target) =
+                (source.clone(), bytes_target.clone(), clone_target.clone());
+            let (by_bytes, by_clone) = (&mut by_bytes, &mut by_clone);
+            async move {
+                copy_file_with(&cx, &source, &bytes_target, by_bytes, None).unwrap();
+                copy_file_with(&cx, &source, &clone_target, by_clone, Some(clone)).unwrap();
+            }
+        });
+        for (stats, target) in [(&by_bytes, &bytes_target), (&by_clone, &clone_target)] {
+            assert_eq!(fs::read(target).unwrap(), bytes);
+            assert_eq!((stats.files, stats.bytes, stats.linked), (1, 200_000, 0));
+            assert_eq!(stats.copied.len(), 1);
+        }
+        (
+            source,
+            by_bytes.copied.pop().unwrap(),
+            by_clone.copied.pop().unwrap(),
+        )
+    }
+
+    #[test]
+    fn c1a_clone_is_byte_equal_distinct_inode_and_recorded_like_the_byte_copy() {
+        let parent = tempfile::tempdir().unwrap();
+        CLONES.with(|clones| clones.set(0));
+        let (source, by_bytes, by_clone) = copy_both_ways(parent.path(), counted_clone);
+        // The temporary folder is on APFS on a Mac, where the clone must run.
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(CLONES.with(std::cell::Cell::get), 1, "clone path not taken");
+        assert_eq!((by_clone.1, by_clone.2), (by_bytes.1, by_bytes.2));
+        assert_eq!(by_clone.2, <[u8; 32]>::from(Sha256::digest(fs::read(&source).unwrap())));
+        let (original, cloned) = (
+            fs::metadata(&source).unwrap(),
+            fs::metadata(&by_clone.0).unwrap(),
+        );
+        assert_ne!(original.ino(), cloned.ino());
+        assert_eq!((original.nlink(), cloned.nlink()), (1, 1));
+        // Writing the candidate's clone leaves the predecessor's bytes alone.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&by_clone.0)
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(fs::read(&source).unwrap())),
+            by_bytes.2
+        );
+    }
+
+    #[test]
+    fn c1a_failed_clone_falls_back_to_the_byte_copy() {
+        let parent = tempfile::tempdir().unwrap();
+        let (_, by_bytes, by_clone) = copy_both_ways(parent.path(), failing_clone);
+        assert_eq!((by_clone.1, by_clone.2), (by_bytes.1, by_bytes.2));
+    }
+
+    #[test]
+    fn c1a_switch_off_selects_only_the_byte_copy() {
+        assert!(clone_for_copy(false).is_none());
+        assert!(clone_for_copy(true).is_some());
     }
 
     #[test]
