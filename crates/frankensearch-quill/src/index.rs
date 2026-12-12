@@ -10478,6 +10478,7 @@ impl QuillWriterState {
             let plan = plan_tier_merge_with_fit(
                 &snapshot.loaded_manifest().manifest.segments,
                 policy,
+                self.config.balanced_tier_merges,
                 |range| sizing.check(range).is_ok(),
             )?;
             let Some(plan) = plan else {

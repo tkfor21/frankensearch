@@ -319,6 +319,10 @@ impl QuillConfigReceipt {
             // knob: subjects always open with full checks (`to_config` sets
             // `None`), so the receipt does not record it.
             read_open_receipt_directory: _,
+            // Experiment E3, off by default and never enabled for gauntlet
+            // subjects (`to_config` sets `false`); not recorded, so a
+            // receipt keeps its v1 shape.
+            balanced_tier_merges: _,
         } = config.clone();
         Self {
             schema_version: Self::CURRENT_SCHEMA_VERSION,
@@ -379,6 +383,7 @@ impl QuillConfigReceipt {
             max_visibility_lag_ms: self.max_visibility_lag_ms,
             quarantine_on_unrepairable: self.quarantine_on_unrepairable,
             read_open_receipt_directory: None,
+            balanced_tier_merges: false,
         })
     }
 

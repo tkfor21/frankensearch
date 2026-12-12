@@ -1883,16 +1883,22 @@ pub fn plan_tier_merge(
     segments: &[ManifestSegment],
     policy: TierMergePolicy,
 ) -> Result<Option<TierMergePlan>, TierPolicyError> {
-    plan_tier_merge_with_fit(segments, policy, |range| {
+    plan_tier_merge_with_fit(segments, policy, false, |range| {
         manifest_concat_fits(&segments[range])
     })
 }
 
 /// Snapshot callers supply the section-table projection, avoiding the
 /// conservative file-size bound needed by the manifest-only public planner.
+///
+/// `balanced` is experiment E3 ([`crate::config::QuillConfig::balanced_tier_merges`]):
+/// a window in which one source outweighs all the others together, in file
+/// bytes, is skipped, unless the manifest holds more than
+/// [`crate::config::BALANCED_TIER_MERGE_CAP_FANOUTS`]` * fanout` segments.
 pub(crate) fn plan_tier_merge_with_fit(
     segments: &[ManifestSegment],
     policy: TierMergePolicy,
+    balanced: bool,
     mut fits: impl FnMut(Range<usize>) -> bool,
 ) -> Result<Option<TierMergePlan>, TierPolicyError> {
     validate_tier_policy(policy)?;
@@ -1900,6 +1906,11 @@ pub(crate) fn plan_tier_merge_with_fit(
     if segments.len() < policy.fanout {
         return Ok(None);
     }
+    let balanced = balanced
+        && segments.len()
+            <= policy
+                .fanout
+                .saturating_mul(crate::config::BALANCED_TIER_MERGE_CAP_FANOUTS);
     for (start, sources) in segments.windows(policy.fanout).enumerate() {
         let first = &sources[0];
         let tier = policy.classify_width(first.docid_hi - first.docid_lo);
@@ -1907,6 +1918,9 @@ pub(crate) fn plan_tier_merge_with_fit(
             .iter()
             .any(|segment| policy.classify_width(segment.docid_hi - segment.docid_lo) != tier)
         {
+            continue;
+        }
+        if balanced && tier_window_is_dominated(sources) {
             continue;
         }
         let docid_lo = first.docid_lo;
@@ -1944,6 +1958,17 @@ pub(crate) fn plan_tier_merge_with_fit(
         }));
     }
     Ok(None)
+}
+
+/// Experiment E3: whether one source's file is larger than all the other
+/// sources' files together, so merging the window would mostly rewrite it.
+fn tier_window_is_dominated(sources: &[ManifestSegment]) -> bool {
+    let total = sources
+        .iter()
+        .fold(0_u128, |sum, segment| sum + u128::from(segment.file_len));
+    sources
+        .iter()
+        .any(|segment| u128::from(segment.file_len) * 2 > total)
 }
 
 /// Manifest-only admission combines the conservative layout bound with the
@@ -19419,6 +19444,152 @@ mod tests {
         assert_eq!(plan.source_segment_ids, [2, 3]);
         segments[1].file_len = u64::from(u32::MAX);
         assert!(plan_tier_merge(&segments, policy).unwrap().is_none());
+    }
+
+    fn e3_policy() -> TierMergePolicy {
+        TierMergePolicy::from_config(&crate::config::QuillConfig::default())
+    }
+
+    /// Segments `first_id..first_id + count`, each `width` docids wide and
+    /// `file_len` bytes, laid end to end from `docid_lo`.
+    fn e3_run(
+        first_id: u64,
+        docid_lo: u64,
+        count: u64,
+        width: u64,
+        file_len: u64,
+    ) -> Vec<ManifestSegment> {
+        (0..count)
+            .map(|n| {
+                let lo = docid_lo + n * width;
+                let mut segment = tier_test_segment(first_id + n, lo, lo + width);
+                segment.file_len = file_len;
+                segment
+            })
+            .collect()
+    }
+
+    #[test]
+    fn e3_balanced_planner_skips_windows_a_large_segment_dominates() {
+        let mut segments = e3_run(1, 0, 1, 512, 8_000);
+        segments.extend(e3_run(2, 512, 7, 64, 1_000));
+        let ordinary = plan_tier_merge_with_fit(&segments, e3_policy(), false, |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.source_segment_ids, (1..=8).collect::<Vec<_>>());
+        assert!(
+            plan_tier_merge_with_fit(&segments, e3_policy(), true, |_| true)
+                .unwrap()
+                .is_none()
+        );
+        // Eight comparable new segments merge among themselves.
+        segments.extend(e3_run(9, 512 + 7 * 64, 1, 64, 1_000));
+        let balanced = plan_tier_merge_with_fit(&segments, e3_policy(), true, |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(balanced.source_segment_ids, (2..=9).collect::<Vec<_>>());
+        // A segment exactly half of the window is not dominant.
+        let mut even = e3_run(1, 0, 1, 64, 7_000);
+        even.extend(e3_run(2, 64, 7, 64, 1_000));
+        assert!(
+            plan_tier_merge_with_fit(&even, e3_policy(), true, |_| true)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn e3_balanced_planner_reverts_to_the_ordinary_rule_above_its_cap() {
+        let cap = 8 * crate::config::BALANCED_TIER_MERGE_CAP_FANOUTS;
+        // Alternate one dominant segment and seven small ones: no balanced
+        // window exists at any length.
+        let mut segments = Vec::new();
+        let mut next_id = 1;
+        let mut lo = 0;
+        while segments.len() < cap {
+            segments.extend(e3_run(next_id, lo, 1, 64, 1_000_000));
+            segments.extend(e3_run(next_id + 1, lo + 64, 7, 64, 1));
+            next_id += 8;
+            lo += 8 * 64;
+        }
+        assert_eq!(segments.len(), cap);
+        assert!(
+            plan_tier_merge_with_fit(&segments, e3_policy(), true, |_| true)
+                .unwrap()
+                .is_none()
+        );
+        segments.extend(e3_run(next_id, lo, 1, 64, 1));
+        let plan = plan_tier_merge_with_fit(&segments, e3_policy(), true, |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.source_segment_ids, (1..=8).collect::<Vec<_>>());
+    }
+
+    /// Replay `appends` one-segment appends through the planner, merging to
+    /// a fixed point after each, as `apply_tier_policy` does. Returns the
+    /// bytes written by merges, the largest segment count seen after a
+    /// merge pass, and the final segments.
+    fn e3_replay(
+        appends: u64,
+        file_len: u64,
+        balanced: bool,
+    ) -> (u64, usize, Vec<ManifestSegment>) {
+        let mut segments: Vec<ManifestSegment> = Vec::new();
+        let mut written = 0_u64;
+        let mut peak = 0;
+        let mut next_id = 1_u64;
+        for n in 0..appends {
+            segments.extend(e3_run(next_id, n * 64, 1, 64, file_len));
+            next_id += 1;
+            while let Some(plan) =
+                plan_tier_merge_with_fit(&segments, e3_policy(), balanced, |_| true).unwrap()
+            {
+                let start = segments
+                    .iter()
+                    .position(|segment| segment.segment_id == plan.source_segment_ids[0])
+                    .unwrap();
+                let end = start + plan.source_segment_ids.len();
+                let bytes = segments[start..end]
+                    .iter()
+                    .map(|segment| segment.file_len)
+                    .sum::<u64>();
+                let mut merged = tier_test_segment(next_id, plan.docid_lo, plan.docid_hi);
+                merged.file_len = bytes;
+                next_id += 1;
+                written += bytes;
+                segments.splice(start..end, [merged]);
+            }
+            peak = peak.max(segments.len());
+        }
+        (written, peak, segments)
+    }
+
+    #[test]
+    fn e3_balanced_merges_rewrite_less_and_keep_the_segment_count_bounded() {
+        for appends in [64_u64, 1_000] {
+            let (ordinary_bytes, ordinary_peak, ordinary) = e3_replay(appends, 1_000, false);
+            let (balanced_bytes, balanced_peak, balanced) = e3_replay(appends, 1_000, true);
+            assert!(
+                balanced_bytes < ordinary_bytes,
+                "{appends}: balanced {balanced_bytes} >= ordinary {ordinary_bytes}"
+            );
+            assert!(ordinary_peak < 8, "{appends}: {ordinary_peak}");
+            assert!(
+                balanced_peak <= 8 * crate::config::BALANCED_TIER_MERGE_CAP_FANOUTS,
+                "{appends}: {balanced_peak}"
+            );
+            // Both cover every docid exactly once, in order.
+            for segments in [&ordinary, &balanced] {
+                assert_eq!(segments.first().unwrap().docid_lo, 0);
+                assert_eq!(segments.last().unwrap().docid_hi, appends * 64);
+                assert!(segments.windows(2).all(|w| w[0].docid_hi == w[1].docid_lo));
+            }
+            eprintln!(
+                "E3 replay {appends} appends: ordinary {ordinary_bytes} B written, peak {ordinary_peak}, final {}; balanced {balanced_bytes} B, peak {balanced_peak}, final {}",
+                ordinary.len(),
+                balanced.len()
+            );
+        }
     }
 
     #[test]
