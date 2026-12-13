@@ -26604,12 +26604,7 @@ impl FsfsRuntime {
         };
         let index = {
             let _stage = frankensearch_core::exp::stage("quill_open");
-            QuillIndex::create(
-                cx,
-                &lexical_path,
-                Self::one_shot_lexical_config_for(mutations),
-            )
-            .await?
+            QuillIndex::create(cx, &lexical_path, Self::one_shot_lexical_config()).await?
         };
         Self::publish_one_shot_lexical_mutations(cx, &index, mutations, reclaim_unpublished)
             .await?;
@@ -26618,33 +26613,14 @@ impl FsfsRuntime {
 
     fn one_shot_lexical_config() -> QuillConfig {
         // Experiment E3: the one place its switch is read.
-        Self::one_shot_lexical_config_with(
-            frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::E3),
-            false,
-        )
+        Self::one_shot_lexical_config_with(frankensearch_core::exp::enabled(
+            frankensearch_core::exp::Switch::E3,
+        ))
     }
 
-    /// [`Self::one_shot_lexical_config`] for a session that applies
-    /// `mutations`. Experiment D3c (its one read): a session without upserts
-    /// runs no automatic compaction or tier merge.
-    fn one_shot_lexical_config_for(mutations: &[LexicalMutation]) -> QuillConfig {
-        let delete_only = mutations.iter().all(|mutation| {
-            mutation.change == crate::lexical_pipeline::LexicalMutationKind::Delete
-        });
-        let mut config = Self::one_shot_lexical_config();
-        if delete_only && frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::D3c) {
-            config = Self::one_shot_lexical_config_with(config.balanced_tier_merges, true);
-        }
-        config
-    }
-
-    /// [`Self::one_shot_lexical_config`] with experiments E3 (balanced tier
-    /// merges) and D3c (no maintenance: automatic compaction and tier merges
-    /// suppressed through their documented off values) chosen by the caller.
-    fn one_shot_lexical_config_with(
-        balanced_tier_merges: bool,
-        suppress_maintenance: bool,
-    ) -> QuillConfig {
+    /// [`Self::one_shot_lexical_config`] with experiment E3 (balanced tier
+    /// merges) chosen by the caller.
+    fn one_shot_lexical_config_with(balanced_tier_merges: bool) -> QuillConfig {
         // Keyword segments carry no repair sidecars (bd-2pkpj): they rebuild
         // from sources, so a segment that fails verification is quarantined
         // and its documents reindexed rather than repaired.
@@ -26654,27 +26630,13 @@ impl FsfsRuntime {
         // leaves the merge's inputs named by MANIFEST.prev and so on disk:
         // a complete-generation candidate then sealed them too, a second copy
         // of every merged row (bd-dnqgr).
-        let defaults = QuillConfig::default();
         QuillConfig {
             bulk_load_mode: true,
             max_ingest_shards: 1,
             deterministic_ingest: true,
             quarantine_on_unrepairable: true,
             balanced_tier_merges,
-            // Experiment D3c: `1.0` disables automatic compaction and a
-            // fanout no manifest can reach disables tier merges (the values
-            // Quill documents and its cass lane uses for the same purpose).
-            compaction_tombstone_density: if suppress_maintenance {
-                1.0
-            } else {
-                defaults.compaction_tombstone_density
-            },
-            tier_fanout: if suppress_maintenance {
-                usize::MAX
-            } else {
-                defaults.tier_fanout
-            },
-            ..defaults
+            ..QuillConfig::default()
         }
     }
 
@@ -36643,44 +36605,6 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::fs;
     use std::future::{Future, poll_fn};
-
-    /// Experiments E3 and D3c leave the one-shot config exactly as before
-    /// when off; D3c changes only the two maintenance knobs, to valid values.
-    #[test]
-    fn d3c_one_shot_config_suppresses_only_maintenance() {
-        use frankensearch_quill::QuillConfig;
-        let before = QuillConfig {
-            bulk_load_mode: true,
-            max_ingest_shards: 1,
-            deterministic_ingest: true,
-            quarantine_on_unrepairable: true,
-            ..QuillConfig::default()
-        };
-        assert_eq!(
-            super::FsfsRuntime::one_shot_lexical_config_with(false, false),
-            before
-        );
-        let suppressed = super::FsfsRuntime::one_shot_lexical_config_with(false, true);
-        assert_eq!(suppressed.compaction_tombstone_density, 1.0);
-        assert_eq!(suppressed.tier_fanout, usize::MAX);
-        assert!(suppressed.validate().is_ok());
-        assert_eq!(
-            QuillConfig {
-                compaction_tombstone_density: before.compaction_tombstone_density,
-                tier_fanout: before.tier_fanout,
-                ..suppressed
-            },
-            before
-        );
-        let balanced = super::FsfsRuntime::one_shot_lexical_config_with(true, false);
-        assert_eq!(
-            QuillConfig {
-                balanced_tier_merges: false,
-                ..balanced
-            },
-            before
-        );
-    }
 
     #[test]
     fn source_policy_distinguishes_absence_from_incomplete_observation() {
