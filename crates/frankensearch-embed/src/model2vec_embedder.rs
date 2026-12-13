@@ -3467,6 +3467,48 @@ mod tests {
         assert!(load_compiled_tokenizer(&cache, &new_sha).is_none());
     }
 
+    /// Experiment B3b: a cache another builder wrote from these very
+    /// `tokenizer.json` bytes is never served (a hit skips the vocabulary
+    /// check, so a builder change must invalidate old caches); the next
+    /// compiled load rebuilds it under this builder.
+    #[test]
+    fn b3b_cache_from_another_builder_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        let cache = dir.path().join(COMPILED_TOKENIZER_FILENAME);
+        fs::write(&path, b3b_unigram_tokenizer_json(-2.0)).unwrap();
+        let sha = b3b_sha(&path);
+        let content = fs::read_to_string(&path).unwrap();
+        let Model2VecTokenizer::CompactUnigram(compact) =
+            Model2VecTokenizer::from_file_with(&path, false).unwrap()
+        else {
+            panic!("the fixture is a compact Unigram tokenizer");
+        };
+
+        let foreign = compact_unigram::encode_compiled_tokenizer_by(
+            "frankensearch-embed/0.0.0/compact-unigram/r0",
+            &sha,
+            &content,
+            &compact,
+        )
+        .unwrap();
+        persist_compiled_tokenizer(&cache, &foreign).unwrap();
+        assert!(
+            load_compiled_tokenizer(&cache, &sha).is_none(),
+            "a cache written by another builder must not be served"
+        );
+
+        let expected = b3b_ids(&Model2VecTokenizer::from_file_with(&path, false).unwrap());
+        let rebuilt = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        assert_eq!(b3b_ids(&rebuilt), expected);
+        assert_ne!(
+            fs::read(&cache).unwrap(),
+            foreign,
+            "the cache was not rewritten"
+        );
+        assert!(load_compiled_tokenizer(&cache, &sha).is_some());
+    }
+
     /// Experiment B3b on the real potion tokenizer, staged into a temp dir
     /// (the user's model cache is never written): cold and warm compiled
     /// loads give the ordinary path's ids and embeddings, bit for bit.
