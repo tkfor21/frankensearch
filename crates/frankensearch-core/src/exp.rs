@@ -15,110 +15,32 @@ use std::time::Instant;
 const TIMING_ENV: &str = "FSFS_EXP_STAGE_TIMING";
 
 /// One experiment switch. Each is enabled by `FSFS_EXP_<LABEL>=1`.
+///
+/// Only switches some code still reads are listed: the adopted changes became
+/// the default and the rest were dropped (bd-hp-decide-switch-adoption-huy7q).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Switch {
-    A1,
-    A2,
-    B2,
-    B3a,
-    B3b,
-    B3c,
-    C1a,
-    C1b,
+    /// Remember verified file digests between calls (until bd-dv0dx).
     C2,
-    C3,
-    D1,
-    D2a,
-    D2b,
-    D3a,
-    D3b,
-    D3c,
-    E1,
-    E2,
-    E3,
-    F1,
-    F2,
 }
 
 impl Switch {
     /// Every switch, in declaration order.
-    pub const ALL: &'static [Self] = &[
-        Self::A1,
-        Self::A2,
-        Self::B2,
-        Self::B3a,
-        Self::B3b,
-        Self::B3c,
-        Self::C1a,
-        Self::C1b,
-        Self::C2,
-        Self::C3,
-        Self::D1,
-        Self::D2a,
-        Self::D2b,
-        Self::D3a,
-        Self::D3b,
-        Self::D3c,
-        Self::E1,
-        Self::E2,
-        Self::E3,
-        Self::F1,
-        Self::F2,
-    ];
+    pub const ALL: &'static [Self] = &[Self::C2];
 
     /// Environment variable that enables this switch.
     #[must_use]
     pub const fn env_name(self) -> &'static str {
         match self {
-            Self::A1 => "FSFS_EXP_A1",
-            Self::A2 => "FSFS_EXP_A2",
-            Self::B2 => "FSFS_EXP_B2",
-            Self::B3a => "FSFS_EXP_B3A",
-            Self::B3b => "FSFS_EXP_B3B",
-            Self::B3c => "FSFS_EXP_B3C",
-            Self::C1a => "FSFS_EXP_C1A",
-            Self::C1b => "FSFS_EXP_C1B",
             Self::C2 => "FSFS_EXP_C2",
-            Self::C3 => "FSFS_EXP_C3",
-            Self::D1 => "FSFS_EXP_D1",
-            Self::D2a => "FSFS_EXP_D2A",
-            Self::D2b => "FSFS_EXP_D2B",
-            Self::D3a => "FSFS_EXP_D3A",
-            Self::D3b => "FSFS_EXP_D3B",
-            Self::D3c => "FSFS_EXP_D3C",
-            Self::E1 => "FSFS_EXP_E1",
-            Self::E2 => "FSFS_EXP_E2",
-            Self::E3 => "FSFS_EXP_E3",
-            Self::F1 => "FSFS_EXP_F1",
-            Self::F2 => "FSFS_EXP_F2",
         }
     }
 
-    /// Short label used in reports, such as `B3a`.
+    /// Short label used in reports, such as `C2`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::A1 => "A1",
-            Self::A2 => "A2",
-            Self::B2 => "B2",
-            Self::B3a => "B3a",
-            Self::B3b => "B3b",
-            Self::B3c => "B3c",
-            Self::C1a => "C1a",
-            Self::C1b => "C1b",
             Self::C2 => "C2",
-            Self::C3 => "C3",
-            Self::D1 => "D1",
-            Self::D2a => "D2a",
-            Self::D2b => "D2b",
-            Self::D3a => "D3a",
-            Self::D3b => "D3b",
-            Self::D3c => "D3c",
-            Self::E1 => "E1",
-            Self::E2 => "E2",
-            Self::E3 => "E3",
-            Self::F1 => "F1",
-            Self::F2 => "F2",
         }
     }
 
@@ -361,7 +283,7 @@ mod tests {
 
     #[test]
     fn switch_env_names_are_unique_and_prefixed() {
-        assert_eq!(Switch::ALL.len(), 21);
+        assert_eq!(Switch::ALL.len(), 1);
         let mut seen = HashSet::new();
         for switch in Switch::ALL {
             assert!(switch.env_name().starts_with("FSFS_EXP_"));
@@ -371,8 +293,8 @@ mod tests {
                 switch.env_name()
             );
         }
-        assert_eq!(Switch::B3a.env_name(), "FSFS_EXP_B3A");
-        assert_eq!(Switch::B3a.label(), "B3a");
+        assert_eq!(Switch::C2.env_name(), "FSFS_EXP_C2");
+        assert_eq!(Switch::C2.label(), "C2");
     }
 
     #[test]
