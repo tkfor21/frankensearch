@@ -1,7 +1,6 @@
 //! Production-executable correctness checks for the fork hot-path changes
 //! that are now fsfs's default behavior (clone and skip on copy, parallel
-//! hashing, digest receipts, one durability barrier per seal, balanced tier
-//! merges, the compiled tokenizer cache).
+//! hashing, digest receipts).
 //!
 //! There are no feature switches. Each check compares against a fixed
 //! expected result, a fallback path that still exists, or the predecessor
@@ -223,22 +222,6 @@ fn json_output(output: &Output) -> Value {
     value
 }
 
-/// Remove the fields that differ between two otherwise identical runs.
-fn normalized(stdout: &[u8], root: &Path) -> Value {
-    let text = String::from_utf8(stdout.to_vec()).expect("UTF-8 stdout");
-    let root = root.display().to_string();
-    let mut value: Value =
-        serde_json::from_str(&text.replace(&root, "<root>")).expect("one JSON envelope");
-    let object = value.as_object_mut().expect("envelope object");
-    object.remove("ts");
-    if let Some(data) = object.get_mut("data").and_then(Value::as_object_mut) {
-        for field in ["generation_id", "generation_path", "manifest_sha256"] {
-            data.remove(field);
-        }
-    }
-    value
-}
-
 /// A delete's copy clones or links every file, and the store it leaves
 /// searches and accepts another mutation. That a clone writes no file data
 /// is covered where it can be observed, by the unit tests beside the copy
@@ -319,23 +302,6 @@ impl Fixture {
             .collect()
     }
 }
-
-/// Files whose bytes embed something run-specific, compared by name only
-/// (Quill's manifests carry a time in seconds, so two quick runs can
-/// agree on them by chance).
-const RUN_SPECIFIC: &[&str] = &[
-    // The seal inventory: the generation id and the digests of the files below.
-    "FSFS-BUNDLE.json",
-    // Reuse receipt and sentinel: the generation path and the command's time.
-    "FSFS-REUSE.json",
-    "index_sentinel.json",
-    // Quill's manifest and its predecessor copy: a commit time.
-    "lexical/quill-v1/MANIFEST",
-    "lexical/quill-v1/MANIFEST.prev",
-    // An append's document revision is the wall-clock time in milliseconds.
-    "lexical/index_manifest.json",
-    "vector/index_manifest.json",
-];
 
 /// Longer than the digest memo's fine-grained settling margin (100 ms): a
 /// receipt entry is honored only for a file whose ctime is that old.
@@ -843,108 +809,6 @@ const COPY_VECTOR_DIGESTS: [(&str, &str, &str); 4] = [
         "120bf9faa6bdb8dde3514054c41900548ee0783756e19a4cf815405ae3cd5759",
     ),
 ];
-
-impl Fixture {
-    /// Every hit for `query` as (path, score), in ranked order.
-    fn ranked_hits(&self, query: &str) -> Vec<(String, String)> {
-        let mut child = self.command("search", &[query, "--no-daemon", "--limit", "100"]);
-        let value = json_output(&execute(&mut child));
-        value["data"]["hits"]
-            .as_array()
-            .unwrap_or_else(|| panic!("hits: {value}"))
-            .iter()
-            .map(|hit| {
-                (
-                    hit["path"].as_str().unwrap_or_default().to_owned(),
-                    hit["score"].to_string(),
-                )
-            })
-            .collect()
-    }
-}
-
-/// Run a delete and an append on copies of one semantic store, once as the
-/// reference and once as the subject, calling that side's `prepare` before
-/// every fsfs process it starts; require identical output, generation bytes
-/// (except `RUN_SPECIFIC`) and ranked hits, then a delete and search on the
-/// subject's store.
-fn mutations_match(
-    fixture: &Fixture,
-    tag: &str,
-    prepare_reference: &dyn Fn(),
-    prepare_subject: &dyn Fn(),
-) {
-    let folder = fixture.directory.path().to_path_buf();
-    let base = folder.join(format!("{tag}-base"));
-    copy_dir(&fixture.store, &base);
-    fs::rename(&fixture.store, folder.join(format!("{tag}-indexed")))
-        .expect("set the indexed store aside");
-    let cases: [(&str, &[&str], &[u8]); 2] = [
-        ("delete", &["alpha.md"], b""),
-        (
-            "append-batch",
-            &[],
-            b"{\"id\":\"delta.md\",\"text\":\"sharedtoken delta document\"}\n",
-        ),
-    ];
-    for (command, args, input) in cases {
-        let mut runs = Vec::new();
-        for (label, prepare) in [("reference", prepare_reference), (tag, prepare_subject)] {
-            copy_dir(&base, &fixture.store);
-            prepare();
-            let output = execute_with_input(&mut fixture.command(command, args), input);
-            let generation = generation_of(&json_output(&output));
-            let files = digests(&generation);
-            prepare();
-            let hits = fixture.ranked_hits("sharedtoken");
-            prepare();
-            let on_hits = fixture.ranked_hits("sharedtoken delta");
-            assert!(!hits.is_empty(), "{command} {label}");
-            if label != "reference" {
-                prepare();
-                let again = execute(&mut fixture.command("delete", &["beta.md"]));
-                assert_eq!(
-                    json_output(&again)["data"]["deleted"],
-                    1,
-                    "{command} {label}"
-                );
-                prepare();
-                let after = fixture.ranked_hits("sharedtoken");
-                assert!(!after.is_empty(), "{command} {label}");
-                assert!(
-                    after.iter().all(|(path, _)| !path.ends_with("beta.md")),
-                    "{command} {label}: {after:?}"
-                );
-            }
-            fs::rename(
-                &fixture.store,
-                folder.join(format!("{tag}-{command}-{label}")),
-            )
-            .expect("set the mutated store aside");
-            let mut output = normalized(&output.stdout, &folder);
-            if let Some(data) = output["data"].as_object_mut() {
-                data.retain(|key, _| !key.ends_with("_elapsed_ms"));
-            }
-            runs.push((output, files, hits, on_hits));
-        }
-        let (ref_output, ref_files, ref_hits, ref_query) = &runs[0];
-        let (output, files, hits, query) = &runs[1];
-        assert_eq!(output, ref_output, "{command} {tag}: output");
-        assert_eq!(hits, ref_hits, "{command} {tag}: search results");
-        assert_eq!(query, ref_query, "{command} {tag}: second query results");
-        assert_eq!(
-            files.keys().collect::<Vec<_>>(),
-            ref_files.keys().collect::<Vec<_>>(),
-            "{command} {tag}: file names"
-        );
-        for (name, digest) in files {
-            assert!(
-                ref_files[name] == *digest || RUN_SPECIFIC.contains(&name.as_str()),
-                "{command} {tag}: {name} differs from the reference generation"
-            );
-        }
-    }
-}
 
 /// A sealed store opens, verifies and accepts mutations.
 #[test]

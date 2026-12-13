@@ -727,8 +727,7 @@ impl GenerationBuild {
         if files.is_empty() {
             return Err(invalid(&self.path, "cannot publish an empty bundle"));
         }
-        let shared = self.require_shared_files_unchanged(cx, &files)?;
-        let flush = TreeFlush::for_seal(shared, &self.path)?;
+        self.require_shared_files_unchanged(cx, &files)?;
         let manifest = BundleManifest {
             schema_version: 1,
             generation: self.id.clone(),
@@ -743,21 +742,9 @@ impl GenerationBuild {
             ));
         }
         let manifest_sha256 = digest(&bytes);
-        let manifest_path = self.path.join(COMPLETE_GENERATION_MANIFEST);
-        if flush.plain {
-            write_new_plain_synced(&manifest_path, &bytes)?;
-        } else {
-            write_new_synced(&manifest_path, &bytes)?;
-        }
-        sync_tree_with(cx, &self.path, 0, &flush)?;
-        let generations = File::open(self.store.root.join(GENERATIONS))?;
-        sync_candidate(&generations, flush.plain_for_open(&generations)?)?;
-        // Every file and directory above reached the device with a
-        // plain fsync; this one full flush drains the device's cache,
-        // which fcntl(2) documents persists all of them (same device).
-        if flush.plain {
-            full_flush(&open_regular(&manifest_path)?)?;
-        }
+        write_new_synced(&self.path.join(COMPLETE_GENERATION_MANIFEST), &bytes)?;
+        sync_tree(cx, &self.path, 0)?;
+        File::open(self.store.root.join(GENERATIONS))?.sync_all()?;
         // Detect modifications during validation/sealing before any selection
         // change. Published readers also recheck this inventory on admission.
         let observed = observed_inventory(cx, &self.path, true, &ReceiptHints::new())?;
@@ -781,17 +768,8 @@ impl GenerationBuild {
     /// predecessor's sealed digest: those bytes decayed or were rewritten in
     /// place, under both generations. `files` read every byte, so a successor
     /// seeded by links needs no earlier pass over the shared files.
-    ///
-    /// Returns the `(device, inode)` of every such shared file: each is the
-    /// predecessor's own sealed, immutable file, so its bytes were made
-    /// durable by the seal that first published them.
     #[cfg(unix)]
-    fn require_shared_files_unchanged(
-        &self,
-        cx: &Cx,
-        files: &[Artifact],
-    ) -> SearchResult<SharedInodes> {
-        let mut inodes = SharedInodes::new();
+    fn require_shared_files_unchanged(&self, cx: &Cx, files: &[Artifact]) -> SearchResult<()> {
         if !self.allow_inherited_files {
             for artifact in files {
                 checkpoint(cx)?;
@@ -803,10 +781,10 @@ impl GenerationBuild {
                     ));
                 }
             }
-            return Ok(inodes);
+            return Ok(());
         }
         let Some(pointer) = self.predecessor.as_deref() else {
-            return Ok(inodes);
+            return Ok(());
         };
         let selection = decode_pointer(pointer, &self.store.root)?;
         let predecessor = self.store.root.join(GENERATIONS).join(selection.id);
@@ -841,18 +819,13 @@ impl GenerationBuild {
                     "a file shared with the predecessor differs from its sealed inventory",
                 ));
             }
-            inodes.insert((metadata.dev(), metadata.ino()));
         }
-        Ok(inodes)
+        Ok(())
     }
 
     #[cfg(not(unix))]
-    fn require_shared_files_unchanged(
-        &self,
-        _cx: &Cx,
-        _files: &[Artifact],
-    ) -> SearchResult<SharedInodes> {
-        Ok(SharedInodes::new())
+    fn require_shared_files_unchanged(&self, _cx: &Cx, _files: &[Artifact]) -> SearchResult<()> {
+        Ok(())
     }
 }
 
@@ -2749,10 +2722,6 @@ pub(crate) fn remember_digest_for_test(path: &Path, remembered: &[u8]) {
 }
 
 fn sync_tree(cx: &Cx, root: &Path, depth: usize) -> SearchResult<()> {
-    sync_tree_with(cx, root, depth, &TreeFlush::default())
-}
-
-fn sync_tree_with(cx: &Cx, root: &Path, depth: usize, flush: &TreeFlush) -> SearchResult<()> {
     checkpoint(cx)?;
     if depth > MAX_TREE_DEPTH {
         return Err(invalid(root, "bundle tree exceeds depth limit"));
@@ -2763,13 +2732,9 @@ fn sync_tree_with(cx: &Cx, root: &Path, depth: usize, flush: &TreeFlush) -> Sear
         let path = entry?.path();
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.is_dir() {
-            sync_tree_with(cx, &path, depth + 1, flush)?;
+            sync_tree(cx, &path, depth + 1)?;
         } else if metadata.is_file() {
-            if !flush.skips(&metadata) {
-                let plain = flush.plain_for(&metadata);
-                flush.record(&path, plain);
-                sync_candidate(&open_regular(&path)?, plain)?;
-            }
+            open_regular(&path)?.sync_all()?;
         } else {
             return Err(invalid(
                 &path,
@@ -2777,168 +2742,7 @@ fn sync_tree_with(cx: &Cx, root: &Path, depth: usize, flush: &TreeFlush) -> Sear
             ));
         }
     }
-    let directory = File::open(root)?;
-    let plain = flush.plain_for_open(&directory)?;
-    flush.record(root, plain);
-    sync_candidate(&directory, plain)?;
-    Ok(())
-}
-
-/// The seal's plain flushes rely on one `F_FULLFSYNC` making every earlier plain
-/// `fsync(2)` on the same device durable. Apple documents that for APFS and
-/// HFS+ only, so on any other filesystem (exFAT, SMB, NFS, FUSE, ...) the
-/// seal keeps the full flush per object. An unreadable filesystem type
-/// counts as undocumented.
-#[cfg(target_vendor = "apple")]
-fn full_flush_orders_plain_fsyncs(candidate: &Path) -> bool {
-    rustix::fs::statfs(candidate)
-        .is_ok_and(|stat| documented_barrier_filesystem(&stat.f_fstypename))
-}
-
-/// Off Apple targets a plain `fsync(2)` and `sync_all` are the same call, so
-/// plain flushes give up nothing there.
-#[cfg(all(unix, not(target_vendor = "apple")))]
-fn full_flush_orders_plain_fsyncs(_candidate: &Path) -> bool {
-    true
-}
-
-/// Whether a `statfs` filesystem type name (NUL-terminated) is one whose
-/// `F_FULLFSYNC` Apple documents as a device-wide barrier.
-#[cfg(any(test, target_vendor = "apple"))]
-fn documented_barrier_filesystem(name: &[std::ffi::c_char]) -> bool {
-    let name: Vec<u8> = name
-        .iter()
-        .map(|byte| byte.to_ne_bytes()[0])
-        .take_while(|byte| *byte != 0)
-        .collect();
-    matches!(name.as_slice(), b"apfs" | b"hfs")
-}
-
-/// `(device, inode)` of candidate files shared with the sealed predecessor.
-pub(crate) type SharedInodes = HashSet<(u64, u64)>;
-
-/// Whether writes into an unpublished candidate are flushed with a plain
-/// `fsync(2)` instead of a full flush (`sync_all`, `F_FULLFSYNC` on Apple
-/// targets). The candidate's seal flushes every one of its objects again
-/// (see [`TreeFlush::for_seal`]) and ends with one full flush, so this
-/// gives up nothing. Off on targets without `rustix`'s plain `fsync`.
-pub(crate) const fn candidate_plain_flush() -> bool {
-    cfg!(unix)
-}
-
-/// How [`sync_tree_with`] flushes. The default is the full flush of every
-/// file and directory: what a seal uses where plain flushes are not
-/// documented to be covered by the final full flush.
-#[derive(Debug, Default)]
-struct TreeFlush {
-    /// Plain `fsync(2)` for objects on `device`; a full flush follows them all.
-    plain: bool,
-    /// Device of the candidate directory. An object on another device gets a
-    /// full flush, since the final full flush drains only its own device.
-    device: u64,
-    /// Files shared with the sealed predecessor, which are not flushed again.
-    shared: SharedInodes,
-    /// Every object flushed, with whether its flush was plain (tests only).
-    #[cfg(test)]
-    flushed: std::sync::Mutex<Vec<(PathBuf, bool)>>,
-}
-
-impl TreeFlush {
-    /// Plain flushes, skipping the predecessor's shared files, where the
-    /// final full flush is documented to cover them (see
-    /// [`full_flush_orders_plain_fsyncs`]); otherwise the full flush of
-    /// every object ([`Self::default`]).
-    #[cfg(unix)]
-    // The struct update fills the test-only `flushed` record.
-    #[cfg_attr(not(test), allow(clippy::needless_update))]
-    fn for_seal(shared: SharedInodes, candidate: &Path) -> SearchResult<Self> {
-        if !full_flush_orders_plain_fsyncs(candidate) {
-            return Ok(Self::default());
-        }
-        Ok(Self {
-            plain: true,
-            device: fs::symlink_metadata(candidate)?.dev(),
-            shared,
-            ..Self::default()
-        })
-    }
-
-    #[cfg(test)]
-    fn record(&self, path: &Path, plain: bool) {
-        self.flushed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((path.to_path_buf(), plain));
-    }
-
-    #[cfg(not(test))]
-    #[allow(clippy::unused_self)]
-    const fn record(&self, _path: &Path, _plain: bool) {}
-
-    #[cfg(not(unix))]
-    fn for_seal(_shared: SharedInodes, _candidate: &Path) -> SearchResult<Self> {
-        Ok(Self::default())
-    }
-
-    /// Only with plain flushes: a file that is the predecessor's own sealed inode.
-    #[cfg(unix)]
-    fn skips(&self, metadata: &fs::Metadata) -> bool {
-        self.plain && self.shared.contains(&(metadata.dev(), metadata.ino()))
-    }
-
-    #[cfg(not(unix))]
-    fn skips(&self, _metadata: &fs::Metadata) -> bool {
-        false
-    }
-
-    #[cfg(unix)]
-    fn plain_for(&self, metadata: &fs::Metadata) -> bool {
-        self.plain && metadata.dev() == self.device
-    }
-
-    #[cfg(not(unix))]
-    fn plain_for(&self, _metadata: &fs::Metadata) -> bool {
-        false
-    }
-
-    fn plain_for_open(&self, file: &File) -> SearchResult<bool> {
-        if !self.plain {
-            return Ok(false);
-        }
-        Ok(self.plain_for(&file.metadata()?))
-    }
-}
-
-/// Flush a file or directory of an unpublished candidate: `sync_all` (a full
-/// flush) when `plain` is false, else a plain `fsync(2)` that hands the data
-/// to the device without draining its cache.
-pub(crate) fn sync_candidate(file: &File, plain: bool) -> std::io::Result<()> {
-    if plain {
-        plain_fsync(file)
-    } else {
-        file.sync_all()
-    }
-}
-
-#[cfg(unix)]
-fn plain_fsync(file: &File) -> std::io::Result<()> {
-    rustix::fs::fsync(file).map_err(std::io::Error::from)
-}
-
-#[cfg(not(unix))]
-fn plain_fsync(file: &File) -> std::io::Result<()> {
-    file.sync_all()
-}
-
-/// One full flush, counted: `F_FULLFSYNC` on Apple targets, which fcntl(2)
-/// documents as draining the device's queue so that "data that had been
-/// fsync'd on the same device before is guaranteed to be persisted when this
-/// call returns"; `sync_all` elsewhere.
-fn full_flush(file: &File) -> std::io::Result<()> {
-    #[cfg(target_vendor = "apple")]
-    rustix::fs::fcntl_fullfsync(file)?;
-    #[cfg(not(target_vendor = "apple"))]
-    file.sync_all()?;
+    File::open(root)?.sync_all()?;
     Ok(())
 }
 
@@ -3294,15 +3098,6 @@ fn write_new_synced(path: &Path, bytes: &[u8]) -> SearchResult<()> {
     Ok(())
 }
 
-/// [`write_new_synced`] with a plain `fsync(2)` (inside a candidate whose
-/// seal ends with a full flush).
-fn write_new_plain_synced(path: &Path, bytes: &[u8]) -> SearchResult<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    plain_fsync(&file)?;
-    Ok(())
-}
-
 fn open_regular(path: &Path) -> SearchResult<File> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid(path, "expected a non-symlink regular file"));
@@ -3427,168 +3222,6 @@ fn invalid(path: &Path, detail: &str) -> SearchError {
     SearchError::IndexCorrupted {
         path: path.to_path_buf(),
         detail: detail.to_owned(),
-    }
-}
-
-#[cfg(all(test, unix))]
-mod c3_tests {
-    use super::*;
-    use asupersync::test_utils::run_test_with_cx;
-
-    #[test]
-    fn c3_full_flush_fallback_skips_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("segment");
-        fs::write(&file, b"bytes").unwrap();
-        let metadata = fs::symlink_metadata(&file).unwrap();
-        let mut shared = SharedInodes::new();
-        shared.insert((metadata.dev(), metadata.ino()));
-        // The fallback a seal uses where plain flushes are not covered.
-        let fallback = TreeFlush::default();
-        assert!(!fallback.plain);
-        assert!(fallback.shared.is_empty());
-        assert!(!fallback.skips(&metadata));
-        assert!(!fallback.plain_for(&metadata));
-        assert!(
-            !fallback
-                .plain_for_open(&File::open(root.path()).unwrap())
-                .unwrap()
-        );
-
-        let on = TreeFlush::for_seal(shared, root.path()).unwrap();
-        assert!(on.skips(&metadata));
-        assert!(on.plain_for(&metadata));
-        assert!(
-            on.plain_for_open(&File::open(root.path()).unwrap())
-                .unwrap()
-        );
-        let other = root.path().join("other");
-        fs::write(&other, b"other").unwrap();
-        assert!(!on.skips(&fs::symlink_metadata(&other).unwrap()));
-    }
-
-    #[test]
-    fn c3_another_device_gets_a_full_flush() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("file");
-        fs::write(&file, b"bytes").unwrap();
-        let metadata = fs::symlink_metadata(&file).unwrap();
-        let on = TreeFlush {
-            plain: true,
-            device: metadata.dev().wrapping_add(1),
-            ..TreeFlush::default()
-        };
-        assert!(!on.plain_for(&metadata));
-    }
-
-    fn c_chars(name: &[u8]) -> Vec<std::ffi::c_char> {
-        let mut out: Vec<std::ffi::c_char> = name
-            .iter()
-            .map(|byte| std::ffi::c_char::from_ne_bytes([*byte]))
-            .collect();
-        out.resize(16, 0);
-        out
-    }
-
-    /// A seal uses plain flushes only where Apple documents `F_FULLFSYNC`
-    /// as a device-wide barrier.
-    #[test]
-    fn c3_plain_flushes_only_on_documented_barrier_filesystems() {
-        for name in [&b"apfs"[..], b"hfs"] {
-            assert!(documented_barrier_filesystem(&c_chars(name)), "{name:?}");
-        }
-        for name in [
-            &b"exfat"[..],
-            b"msdos",
-            b"smbfs",
-            b"nfs",
-            b"devfs",
-            b"apfsx",
-            b"",
-        ] {
-            assert!(!documented_barrier_filesystem(&c_chars(name)), "{name:?}");
-        }
-        #[cfg(target_vendor = "apple")]
-        {
-            // The test temp folder is on APFS on this Mac; /dev is devfs.
-            let root = tempfile::tempdir().unwrap();
-            assert!(full_flush_orders_plain_fsyncs(root.path()));
-            assert!(
-                TreeFlush::for_seal(SharedInodes::new(), root.path())
-                    .unwrap()
-                    .plain
-            );
-            let dev = Path::new("/dev");
-            assert!(!full_flush_orders_plain_fsyncs(dev));
-            let refused = TreeFlush::for_seal(SharedInodes::new(), dev).unwrap();
-            assert!(
-                !refused.plain,
-                "a non-APFS candidate must keep the full flushes"
-            );
-        }
-    }
-
-    /// Every file and directory of the candidate is flushed, plainly where
-    /// the seal may and fully in the fallback, except (plain only) the
-    /// predecessor's shared files: removing any flush from `sync_tree_with`
-    /// fails this test.
-    #[test]
-    fn c3_tree_flush_covers_every_object_but_shared_files() {
-        run_test_with_cx(|cx| async move {
-            let root = tempfile::tempdir().unwrap();
-            let root = root.path().canonicalize().unwrap();
-            fs::create_dir(root.join("nested")).unwrap();
-            fs::write(root.join("nested").join("a"), b"a").unwrap();
-            fs::write(root.join("b"), b"b").unwrap();
-            fs::write(root.join("shared"), b"s").unwrap();
-            let shared_metadata = fs::symlink_metadata(root.join("shared")).unwrap();
-            let mut shared = SharedInodes::new();
-            shared.insert((shared_metadata.dev(), shared_metadata.ino()));
-            let sorted = |flush: &TreeFlush| {
-                let mut flushed = flush.flushed.lock().unwrap().clone();
-                flushed.sort();
-                flushed
-            };
-
-            let on = TreeFlush::for_seal(shared.clone(), &root).unwrap();
-            assert!(on.plain, "the test temp folder must take the plain path");
-            sync_tree_with(&cx, &root, 0, &on).unwrap();
-            let mut expected = vec![
-                (root.clone(), true),
-                (root.join("b"), true),
-                (root.join("nested"), true),
-                (root.join("nested").join("a"), true),
-            ];
-            expected.sort();
-            assert_eq!(sorted(&on), expected);
-
-            let off = TreeFlush::default();
-            sync_tree_with(&cx, &root, 0, &off).unwrap();
-            let mut expected = vec![
-                (root.clone(), false),
-                (root.join("b"), false),
-                (root.join("nested"), false),
-                (root.join("nested").join("a"), false),
-                (root.join("shared"), false),
-            ];
-            expected.sort();
-            assert_eq!(sorted(&off), expected);
-        });
-    }
-
-    #[test]
-    fn c3_plain_tree_flush_and_full_flush_succeed() {
-        run_test_with_cx(|cx| async move {
-            let root = tempfile::tempdir().unwrap();
-            fs::create_dir(root.path().join("nested")).unwrap();
-            fs::write(root.path().join("nested").join("a"), b"a").unwrap();
-            fs::write(root.path().join("b"), b"b").unwrap();
-            let flush = TreeFlush::for_seal(SharedInodes::new(), root.path()).unwrap();
-            sync_tree_with(&cx, root.path(), 0, &flush).unwrap();
-            write_new_plain_synced(&root.path().join("manifest"), b"m").unwrap();
-            full_flush(&open_regular(&root.path().join("manifest")).unwrap()).unwrap();
-            assert!(write_new_plain_synced(&root.path().join("manifest"), b"m").is_err());
-        });
     }
 }
 
