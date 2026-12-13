@@ -794,7 +794,20 @@ impl FsfsRuntime {
         let result = match mode {
             GenerationRetention::Off => return RetentionOutcome::Off,
             GenerationRetention::Collect => CompleteGenerationStore::open(cx, root)
-                .and_then(|store| store.collect_retained(cx, RETAINED_PREDECESSORS))
+                .and_then(|store| {
+                    // Switch C2: after a successful collection only, drop the
+                    // receipts of generations that are gone, whether or not
+                    // this pass removed the last of them.
+                    store
+                        .collect_retained(cx, RETAINED_PREDECESSORS)
+                        .inspect(|_| {
+                            store.remove_unusable_digest_receipts(
+                                frankensearch_core::exp::enabled(
+                                    frankensearch_core::exp::Switch::C2,
+                                ),
+                            );
+                        })
+                })
                 .map(RetentionOutcome::Collected),
             GenerationRetention::Report => CompleteGenerationStore::open(cx, root)
                 .and_then(|store| store.plan_retention(cx, RETAINED_PREDECESSORS))
