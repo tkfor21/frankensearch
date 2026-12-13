@@ -814,6 +814,137 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     );
 }
 
+/// A generation id of the store's exact shape that no store minted.
+const FOREIGN_GENERATION: &str = "g-0123456789abcdef0123456789abcdef-01234567-0123456789abcdef";
+
+/// Names directly inside `folder`, sorted.
+fn listing(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .expect("read folder")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Write `bytes` to `path` and age its mtime by an hour.
+fn plant_old(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).expect("plant");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open planted file");
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .expect("age planted file");
+}
+
+#[test]
+fn c2_receipt_cleanup_keeps_receipts_bounded_and_spares_foreign_names() {
+    let fixture = Fixture::lexical_store();
+    let receipts = fixture.receipts();
+    fs::create_dir(&receipts).expect("receipts folder");
+    fs::write(receipts.join("notes.txt"), b"a user's note").expect("plant note");
+    let stale = format!(".{FOREIGN_GENERATION}.4242.1765000000123456789.tmp");
+    plant_old(&receipts.join(&stale), b"abandoned");
+    let fresh = format!(".{FOREIGN_GENERATION}.4243.1765000000123456789.tmp");
+    fs::write(receipts.join(&fresh), b"in flight").expect("plant fresh temporary");
+    plant_old(
+        &receipts.join(format!("{FOREIGN_GENERATION}.v1")),
+        b"orphan",
+    );
+    plant_old(&receipts.join(format!("{FOREIGN_GENERATION}.v2")), b"other");
+
+    let generations = fixture.store.join("generations");
+    let mutations = 6;
+    for n in 0..mutations {
+        std::thread::sleep(C2_SETTLE);
+        let input = format!("{{\"id\":\"c2-{n}.md\",\"text\":\"sharedtoken c2 number {n}\"}}\n");
+        fixture.mutate("append-batch", &[], input.as_bytes(), &["FSFS_EXP_C2"]);
+        let present = listing(&generations);
+        let receipted: Vec<String> = listing(&receipts)
+            .into_iter()
+            .filter_map(|name| name.strip_suffix(".v1").map(str::to_owned))
+            .collect();
+        eprintln!("C2 cleanup after mutation {n}: generations {present:?}, receipts {receipted:?}");
+        assert!(
+            receipted.iter().all(|id| present.contains(id)),
+            "a receipt outlived its generation: {receipted:?} vs {present:?}"
+        );
+        let current = fixture.current_generation();
+        assert!(
+            receipted.contains(&current),
+            "the current generation {current} lost its receipt: {receipted:?}"
+        );
+    }
+    let present = listing(&generations);
+    assert!(
+        present.len() < mutations + 1,
+        "retention retired nothing: {present:?}"
+    );
+    let current = fixture.current_generation();
+    assert!(receipts.join(format!("{current}.v1")).is_file());
+    // Planted names: only the exact orphan receipt and the stale temporary went.
+    let left = listing(&receipts);
+    assert!(left.contains(&"notes.txt".to_owned()), "{left:?}");
+    assert!(left.contains(&fresh), "{left:?}");
+    assert!(
+        left.contains(&format!("{FOREIGN_GENERATION}.v2")),
+        "{left:?}"
+    );
+    assert!(!left.contains(&stale), "{left:?}");
+    assert!(
+        !left.contains(&format!("{FOREIGN_GENERATION}.v1")),
+        "{left:?}"
+    );
+    assert_eq!(
+        fs::read(receipts.join("notes.txt")).expect("note"),
+        b"a user's note"
+    );
+
+    // The current generation's receipt is still used.
+    std::thread::sleep(C2_SETTLE);
+    fixture.c2_search("cleanup-prime");
+    let (hits, read) = fixture.c2_search("cleanup-used");
+    assert_eq!(hits.len(), 3 + mutations);
+    assert_eq!(read, 0, "the surviving receipt must spare every read");
+}
+
+#[test]
+fn c2_off_mutation_leaves_the_receipts_folder_untouched() {
+    let fixture = Fixture::lexical_store();
+    let receipts = fixture.receipts();
+    fs::create_dir(&receipts).expect("receipts folder");
+    let orphan = receipts.join(format!("{FOREIGN_GENERATION}.v1"));
+    let stale = receipts.join(format!(
+        ".{FOREIGN_GENERATION}.4242.1765000000123456789.tmp"
+    ));
+    plant_old(&orphan, b"orphan");
+    plant_old(&stale, b"abandoned");
+    let before = digests(&receipts);
+    let stamps = |path: &Path| {
+        fs::metadata(path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime")
+    };
+    let (orphan_mtime, stale_mtime) = (stamps(&orphan), stamps(&stale));
+    let generations = fixture.store.join("generations");
+    for n in 0..3 {
+        let input = format!("{{\"id\":\"off-{n}.md\",\"text\":\"sharedtoken off number {n}\"}}\n");
+        fixture.mutate("append-batch", &[], input.as_bytes(), &[]);
+    }
+    assert!(listing(&generations).len() < 4, "retention retired nothing");
+    assert_eq!(digests(&receipts), before);
+    assert_eq!(stamps(&orphan), orphan_mtime);
+    assert_eq!(stamps(&stale), stale_mtime);
+}
+
 /// Every timing line of one stage.
 fn stage_lines(timing: &Path, stage: &str) -> Vec<Value> {
     fs::read_to_string(timing)

@@ -2004,11 +2004,17 @@ type ReceiptHints = std::collections::HashMap<String, (digest_memo::Stamp, Strin
 /// error; writing is best effort and never fails the command.
 #[cfg(unix)]
 mod digest_receipt {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::{OsStr, OsString};
     use std::fs::{self, OpenOptions};
     use std::io::{self, ErrorKind, Write};
+    use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+    use rustix::io::Errno;
 
     use serde::{Deserialize, Serialize};
 
@@ -2188,6 +2194,190 @@ mod digest_receipt {
         fs::rename(&temporary, location(root, generation))
     }
 
+    /// A temporary file older than this is abandoned: a live writer holds
+    /// one only between `create_new` and `rename`, milliseconds. A writer
+    /// paused for longer loses its temporary file; its rename then fails and
+    /// is swallowed (`write`), so the cost is one receipt not written.
+    const ABANDONED_TEMPORARY: Duration = Duration::from_secs(10 * 60);
+
+    /// One entry directly inside the receipt folder, as `sweep` saw it. Its
+    /// metadata is the entry's own (`AT_SYMLINK_NOFOLLOW`), never a target's.
+    struct Listed {
+        name: OsString,
+        regular_file: bool,
+        modified: Option<SystemTime>,
+    }
+
+    /// The generation a receipt name names: exactly `<generation id>.v1`.
+    fn receipt_generation(name: &str) -> Option<&str> {
+        name.strip_suffix(".v1")
+            .filter(|id| super::is_generation_id(id))
+    }
+
+    /// Whether `name` is exactly what `write_checked` names its temporary
+    /// file: `.<generation id>.<pid>.<nanos>.tmp`, both numbers decimal.
+    fn is_temporary(name: &str) -> bool {
+        let decimal =
+            |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        let Some(inner) = name
+            .strip_prefix('.')
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+        else {
+            return false;
+        };
+        let mut parts = inner.split('.');
+        parts.next().is_some_and(super::is_generation_id)
+            && parts.next().is_some_and(decimal)
+            && parts.next().is_some_and(decimal)
+            && parts.next().is_none()
+    }
+
+    /// The pure decision: the names in `listing` to unlink. A regular file
+    /// named `<id>.v1` goes when `id` is not in `existing`; a regular file
+    /// named like a writer's temporary goes when its mtime is more than
+    /// `ABANDONED_TEMPORARY` before `now`. Everything else stays.
+    fn unusable(listing: &[Listed], existing: &HashSet<&str>, now: SystemTime) -> Vec<String> {
+        listing
+            .iter()
+            .filter(|entry| entry.regular_file)
+            .filter_map(|entry| {
+                let name = entry.name.to_str()?;
+                let abandoned = || {
+                    is_temporary(name)
+                        && entry
+                            .modified
+                            .and_then(|modified| now.duration_since(modified).ok())
+                            .is_some_and(|age| age > ABANDONED_TEMPORARY)
+                };
+                let remove =
+                    receipt_generation(name).map_or_else(abandoned, |id| !existing.contains(id));
+                remove.then(|| name.to_owned())
+            })
+            .collect()
+    }
+
+    /// Switch C2: unlink the receipts of generations that no longer exist
+    /// and abandoned temporary files. Runs only after a successful retention
+    /// collection in a mutating command. Best effort: any failure is one debug line,
+    /// and a concurrent sweep or receipt writer is harmless (see
+    /// `sweep_checked`). With `enabled` false it does nothing at all.
+    pub(super) fn sweep(root: &Path, enabled: bool) {
+        if !enabled {
+            return;
+        }
+        if let Err(error) = sweep_checked(root, SystemTime::now()) {
+            tracing::debug!(%error, "digest receipt cleanup incomplete");
+        }
+    }
+
+    /// Open `name` directly under the directory `parent` as a directory,
+    /// refusing a symlink (`O_NOFOLLOW`) or any non-directory. `None` when
+    /// it does not exist.
+    fn open_directory(parent: BorrowedFd<'_>, name: &str) -> io::Result<Option<OwnedFd>> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(parent, name, flags, Mode::empty()) {
+            Ok(directory) => Ok(Some(directory)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The entry's own type and mtime (`AT_SYMLINK_NOFOLLOW`); `None` when it
+    /// cannot be examined (for example it vanished).
+    fn examine(directory: BorrowedFd<'_>, name: &OsStr) -> Option<(bool, Option<SystemTime>)> {
+        let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
+        let modified = u64::try_from(stat.st_mtime)
+            .ok()
+            .zip(u32::try_from(stat.st_mtime_nsec).ok())
+            .and_then(|(seconds, nanos)| {
+                UNIX_EPOCH.checked_add(Duration::new(seconds, nanos.min(999_999_999)))
+            });
+        Some((regular, modified))
+    }
+
+    /// Returns how many entries were unlinked.
+    ///
+    /// Every step goes through descriptors: the store root is opened once,
+    /// `digest-receipts` and `generations` are opened beneath it with
+    /// `O_NOFOLLOW | O_DIRECTORY`, entries are listed and examined through the
+    /// receipt folder's descriptor (`statat` with `AT_SYMLINK_NOFOLLOW`) and
+    /// unlinked with `unlinkat` on that same descriptor. Swapping either
+    /// folder for a symlink after the open cannot redirect any lookup or
+    /// unlink. A symlinked or non-directory folder fails the open, so nothing
+    /// is removed.
+    fn sweep_checked(root: &Path, now: SystemTime) -> io::Result<usize> {
+        let root = match rustix::fs::open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(root) => root,
+            Err(Errno::NOENT) => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(folder) = open_directory(root.as_fd(), FOLDER)? else {
+            return Ok(0);
+        };
+        // A store without a `generations` directory, or one that cannot be
+        // opened, is not one to judge receipts by: remove nothing.
+        let Some(generations) = open_directory(root.as_fd(), super::GENERATIONS)? else {
+            return Ok(0);
+        };
+        // The one listing; never recursive.
+        let mut listing = Vec::new();
+        let mut entries = Dir::read_from(&folder)?;
+        while let Some(entry) = entries.read() {
+            let entry = entry?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if name == "." || name == ".." {
+                continue;
+            }
+            // An entry that cannot be examined stays.
+            let (regular_file, modified) = examine(folder.as_fd(), name).unwrap_or((false, None));
+            listing.push(Listed {
+                name: name.to_owned(),
+                regular_file,
+                modified,
+            });
+        }
+        // A generation exists unless the lookup of exactly its name in the
+        // open `generations` directory fails cleanly with ENOENT. Any entry
+        // of any kind, or any other error, keeps its receipt.
+        let existing: HashSet<&str> = listing
+            .iter()
+            .filter_map(|entry| entry.name.to_str().and_then(receipt_generation))
+            .filter(|id| {
+                !matches!(
+                    statat(&generations, *id, AtFlags::SYMLINK_NOFOLLOW),
+                    Err(Errno::NOENT)
+                )
+            })
+            .collect();
+        let doomed = unusable(&listing, &existing, now);
+        remove_names(folder.as_fd(), &doomed)
+    }
+
+    /// Unlink each of `names` directly inside the open directory `folder`.
+    /// `unlinkat` without `AT_REMOVEDIR` removes the entry itself, never a
+    /// symlink's target, and refuses a directory. An entry already gone (a
+    /// concurrent sweep) is not an error; the first other error is returned
+    /// after every name has been tried.
+    fn remove_names(folder: BorrowedFd<'_>, names: &[String]) -> io::Result<usize> {
+        let mut removed = 0;
+        let mut first_error = None;
+        for name in names {
+            match unlinkat(folder, name.as_str(), AtFlags::empty()) {
+                Ok(()) => removed += 1,
+                Err(Errno::NOENT) => {}
+                Err(error) => {
+                    first_error.get_or_insert_with(|| io::Error::from(error));
+                }
+            }
+        }
+        first_error.map_or(Ok(removed), Err)
+    }
+
     #[cfg(test)]
     pub(super) fn load_at(
         root: &Path,
@@ -2203,6 +2393,323 @@ mod digest_receipt {
     pub(super) fn plain_relative_for_test(path: &str) -> bool {
         plain_relative(path)
     }
+
+    #[cfg(test)]
+    mod sweep_tests {
+        use super::*;
+
+        const KEPT: &str = "g-0123456789abcdef0123456789abcdef-01234567-0123456789abcdef";
+        const GONE: &str = "g-fedcba9876543210fedcba9876543210-76543210-fedcba9876543210";
+
+        fn now() -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+        }
+
+        fn file(name: &str, age_secs: u64) -> Listed {
+            Listed {
+                name: OsString::from(name),
+                regular_file: true,
+                modified: Some(now() - Duration::from_secs(age_secs)),
+            }
+        }
+
+        fn decide(listing: &[Listed]) -> Vec<String> {
+            unusable(listing, &HashSet::from([KEPT]), now())
+        }
+
+        fn temporary(id: &str) -> String {
+            format!(".{id}.4242.1765000000123456789.tmp")
+        }
+
+        #[test]
+        fn receipt_of_an_existing_generation_is_kept_and_of_a_missing_one_removed() {
+            let listing = [
+                file(&format!("{KEPT}.v1"), 0),
+                file(&format!("{GONE}.v1"), 0),
+            ];
+            assert_eq!(decide(&listing), [format!("{GONE}.v1")]);
+            assert!(decide(&[]).is_empty(), "empty listing");
+        }
+
+        #[test]
+        fn every_name_off_the_exact_patterns_is_kept() {
+            let names = [
+                "foo.v1".to_owned(),
+                "notes.txt".to_owned(),
+                format!("{GONE}.v2"),
+                format!("{GONE}.v1.bak"),
+                format!(".{GONE}.v1"),
+                format!("{GONE}.V1"),
+                format!("{GONE}v1"),
+                format!("x{GONE}.v1"),
+                format!("{}.v1", GONE.to_uppercase()),
+                format!("{}.v1", &GONE[..59]),
+                "..".to_owned(),
+                "...v1".to_owned(),
+                "..v1".to_owned(),
+                ".v1".to_owned(),
+                ".hidden".to_owned(),
+                format!(".{GONE}.tmp"),
+                format!(".{GONE}.4242.tmp"),
+                format!(".{GONE}.42a.7.tmp"),
+                format!(".{GONE}..7.tmp"),
+                format!(".{GONE}.1.2.3.tmp"),
+                format!("{GONE}.1.2.tmp"),
+                format!(".{GONE}.1.2.tmp.bak"),
+                ".foo.1.2.tmp".to_owned(),
+            ];
+            // Very old, as old as the clock allows: only the name protects them.
+            let listing: Vec<Listed> = names.iter().map(|name| file(name, 1_000_000)).collect();
+            assert!(decide(&listing).is_empty(), "{:?}", decide(&listing));
+        }
+
+        #[test]
+        fn temporary_files_go_only_when_abandoned() {
+            let fresh = file(&temporary(GONE), 5);
+            let edge = file(&temporary(GONE), 600);
+            let old = file(&temporary(KEPT), 11 * 60);
+            let future = file(&temporary(GONE), 0);
+            let future = Listed {
+                modified: Some(now() + Duration::from_secs(3600)),
+                ..future
+            };
+            let unknown = Listed {
+                modified: None,
+                ..file(&temporary(GONE), 0)
+            };
+            assert_eq!(
+                decide(&[fresh, edge, old, future, unknown]),
+                [temporary(KEPT)],
+                "an old temporary goes even for an existing generation"
+            );
+        }
+
+        #[test]
+        fn non_regular_entries_are_never_chosen() {
+            let mut receipt = file(&format!("{GONE}.v1"), 0);
+            receipt.regular_file = false;
+            let mut old = file(&temporary(GONE), 3600);
+            old.regular_file = false;
+            assert!(decide(&[receipt, old]).is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sweep_touches_only_exact_regular_files_directly_inside_the_folder() {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let folder = root.join(FOLDER);
+            fs::create_dir_all(root.join(super::super::GENERATIONS).join(KEPT)).unwrap();
+            fs::create_dir(&folder).unwrap();
+            let outside = root.join("outside.json");
+            fs::write(&outside, b"precious").unwrap();
+            fs::write(folder.join(format!("{KEPT}.v1")), b"kept").unwrap();
+            fs::write(folder.join(format!("{GONE}.v1")), b"gone").unwrap();
+            fs::write(folder.join(temporary(KEPT)), b"temp").unwrap();
+            fs::write(folder.join("notes.txt"), b"user").unwrap();
+            let third = "g-1111111111111111111111111111111a-22222222-333333333333333a";
+            std::os::unix::fs::symlink(&outside, folder.join(format!("{third}.v1"))).unwrap();
+            let fourth = "g-1111111111111111111111111111111b-22222222-333333333333333b";
+            let subdirectory = folder.join(format!("{fourth}.v1"));
+            fs::create_dir(&subdirectory).unwrap();
+            fs::write(subdirectory.join(format!("{GONE}.v1")), b"nested").unwrap();
+
+            // Now: the temporary is fresh.
+            assert_eq!(sweep_checked(root, SystemTime::now()).unwrap(), 1);
+            assert!(!folder.join(format!("{GONE}.v1")).exists());
+            assert!(folder.join(format!("{KEPT}.v1")).is_file());
+            assert!(folder.join(temporary(KEPT)).is_file());
+            assert!(folder.join("notes.txt").is_file());
+            // The link itself is still there and still resolves to its target.
+            assert_eq!(
+                fs::read(folder.join(format!("{third}.v1"))).unwrap(),
+                b"precious"
+            );
+            assert!(
+                subdirectory.join(format!("{GONE}.v1")).is_file(),
+                "no recursion"
+            );
+
+            // Eleven minutes later the temporary is abandoned.
+            let later = SystemTime::now() + Duration::from_secs(11 * 60);
+            assert_eq!(sweep_checked(root, later).unwrap(), 1);
+            assert!(!folder.join(temporary(KEPT)).exists());
+            assert!(folder.join(format!("{KEPT}.v1")).is_file());
+            assert!(fs::symlink_metadata(folder.join(format!("{third}.v1"))).is_ok());
+            assert!(subdirectory.is_dir());
+            assert!(folder.join("notes.txt").is_file());
+
+            // A generation directory removed after its receipt was written.
+            fs::remove_dir(root.join(super::super::GENERATIONS).join(KEPT)).unwrap();
+            assert_eq!(sweep_checked(root, SystemTime::now()).unwrap(), 1);
+            assert!(!folder.join(format!("{KEPT}.v1")).exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sweep_does_nothing_through_a_symlinked_or_missing_folder() {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let elsewhere = fixture.path().join("elsewhere");
+            fs::create_dir_all(root.join(super::super::GENERATIONS)).unwrap();
+            fs::create_dir(&elsewhere).unwrap();
+            fs::write(elsewhere.join(format!("{GONE}.v1")), b"gone").unwrap();
+            assert_eq!(
+                sweep_checked(&root, SystemTime::now()).unwrap(),
+                0,
+                "absent"
+            );
+            // A symlinked folder: the O_NOFOLLOW open itself refuses it, so
+            // the sweep fails before listing anything (ELOOP on Linux;
+            // macOS reports ENOTDIR for O_DIRECTORY | O_NOFOLLOW on a link).
+            std::os::unix::fs::symlink(&elsewhere, root.join(FOLDER)).unwrap();
+            let refused = sweep_checked(&root, SystemTime::now()).unwrap_err();
+            assert!(
+                [Errno::LOOP, Errno::NOTDIR]
+                    .map(|errno| Some(errno.raw_os_error()))
+                    .contains(&refused.raw_os_error()),
+                "{refused}"
+            );
+            assert!(elsewhere.join(format!("{GONE}.v1")).is_file());
+            assert!(
+                open_directory(
+                    rustix::fs::open(&root, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+                        .unwrap()
+                        .as_fd(),
+                    FOLDER
+                )
+                .is_err()
+            );
+
+            // A regular file where the folder should be.
+            let plain = fixture.path().join("plain");
+            fs::create_dir_all(plain.join(super::super::GENERATIONS)).unwrap();
+            fs::write(plain.join(FOLDER), b"not a folder").unwrap();
+            assert!(sweep_checked(&plain, SystemTime::now()).is_err());
+            assert_eq!(fs::read(plain.join(FOLDER)).unwrap(), b"not a folder");
+
+            // No generations directory: no receipt can be judged.
+            let bare = fixture.path().join("bare");
+            fs::create_dir_all(bare.join(FOLDER)).unwrap();
+            fs::write(bare.join(FOLDER).join(format!("{GONE}.v1")), b"gone").unwrap();
+            assert_eq!(sweep_checked(&bare, SystemTime::now()).unwrap(), 0);
+            assert!(bare.join(FOLDER).join(format!("{GONE}.v1")).is_file());
+
+            // `generations` is a symlink to a real, empty directory: refused,
+            // nothing removed.
+            let linked = fixture.path().join("linked");
+            let real_generations = fixture.path().join("real-generations");
+            fs::create_dir(&real_generations).unwrap();
+            fs::create_dir_all(linked.join(FOLDER)).unwrap();
+            std::os::unix::fs::symlink(&real_generations, linked.join(super::super::GENERATIONS))
+                .unwrap();
+            fs::write(linked.join(FOLDER).join(format!("{GONE}.v1")), b"gone").unwrap();
+            assert!(sweep_checked(&linked, SystemTime::now()).is_err());
+            assert!(linked.join(FOLDER).join(format!("{GONE}.v1")).is_file());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sweep_keeps_links_and_receipts_of_any_generation_entry() {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let folder = root.join(FOLDER);
+            let generations = root.join(super::super::GENERATIONS);
+            fs::create_dir_all(&generations).unwrap();
+            fs::create_dir(&folder).unwrap();
+            // A regular file (not a directory) named like a generation still
+            // counts as an existing entry: its receipt is kept.
+            fs::write(generations.join(GONE), b"not a directory").unwrap();
+            fs::write(folder.join(format!("{GONE}.v1")), b"receipt").unwrap();
+            // A symlink named like a temporary file, pointing at a regular
+            // file outside: the link is kept (it is not a regular file) and
+            // the target is neither followed nor touched.
+            let target = root.join("target.tmp");
+            fs::write(&target, b"precious").unwrap();
+            let link = folder.join(temporary(KEPT));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let later = SystemTime::now() + Duration::from_secs(3600);
+            assert_eq!(sweep_checked(root, later).unwrap(), 0);
+            assert!(folder.join(format!("{GONE}.v1")).is_file());
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read(&link).unwrap(),
+                b"precious",
+                "the link still resolves"
+            );
+        }
+
+        /// Restores a directory's mode on drop, so a failed assertion still
+        /// leaves the temp dir removable.
+        struct RestoreMode(PathBuf, u32);
+
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sweep_keeps_a_receipt_when_its_generation_lookup_fails_otherwise() {
+            use std::os::unix::fs::PermissionsExt;
+            if rustix::process::getuid().is_root() {
+                eprintln!("skipped: permissions do not apply to root");
+                return;
+            }
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let folder = root.join(FOLDER);
+            let generations = root.join(super::super::GENERATIONS);
+            fs::create_dir_all(&generations).unwrap();
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(format!("{GONE}.v1")), b"orphan?").unwrap();
+            // Readable but not searchable: the open succeeds, `statat` of the
+            // id fails with EACCES rather than ENOENT.
+            let _restore = RestoreMode(generations.clone(), 0o755);
+            fs::set_permissions(&generations, fs::Permissions::from_mode(0o444)).unwrap();
+            let directory = rustix::fs::open(
+                &generations,
+                OFlags::RDONLY | OFlags::DIRECTORY,
+                Mode::empty(),
+            )
+            .unwrap();
+            assert_eq!(
+                statat(&directory, GONE, AtFlags::SYMLINK_NOFOLLOW).unwrap_err(),
+                Errno::ACCESS
+            );
+            assert_eq!(sweep_checked(root, SystemTime::now()).unwrap(), 0);
+            assert!(folder.join(format!("{GONE}.v1")).is_file());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn sweep_disabled_touches_nothing_and_vanished_entries_are_not_errors() {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let folder = root.join(FOLDER);
+            fs::create_dir_all(root.join(super::super::GENERATIONS)).unwrap();
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join(format!("{GONE}.v1")), b"gone").unwrap();
+            sweep(root, false);
+            assert!(folder.join(format!("{GONE}.v1")).is_file(), "switch off");
+
+            // A name chosen but removed by someone else before the unlink.
+            let directory =
+                rustix::fs::open(&folder, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+                    .unwrap();
+            let names = [format!("{GONE}.v1"), format!("{KEPT}.v1")];
+            assert_eq!(remove_names(directory.as_fd(), &names).unwrap(), 1);
+            assert!(!folder.join(format!("{GONE}.v1")).exists());
+            assert_eq!(remove_names(directory.as_fd(), &names).unwrap(), 0);
+        }
+    }
 }
 
 /// Without Unix stamps there is nothing to record or trust.
@@ -2217,6 +2724,18 @@ mod digest_receipt {
     }
 
     pub(super) fn write(_: &Path, _: &str, _: &str, _: &[Observed]) {}
+
+    pub(super) fn sweep(_: &Path, _: bool) {}
+}
+
+impl CompleteGenerationStore {
+    /// Switch C2 (`receipts`): after a retention collection, unlink the
+    /// digest receipts of generations that no longer exist and abandoned
+    /// receipt temporary files. Best effort, never an error; with
+    /// `receipts` false nothing is touched.
+    pub(crate) fn remove_unusable_digest_receipts(&self, receipts: bool) {
+        digest_receipt::sweep(&self.root, receipts);
+    }
 }
 
 impl CompleteGenerationStore {
