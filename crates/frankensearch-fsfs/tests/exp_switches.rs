@@ -1006,7 +1006,7 @@ impl Fixture {
 
 #[test]
 #[ignore = "requires FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR with a verified Potion cache"]
-fn f1_generation_matches_switch_off() {
+fn f1_copied_generation_keeps_the_predecessor_bytes() {
     let fixture = Fixture::semantic_store();
     let folder = fixture.directory.path().to_path_buf();
     let base = folder.join("base");
@@ -1020,16 +1020,19 @@ fn f1_generation_matches_switch_off() {
             b"{\"id\":\"delta.md\",\"text\":\"sharedtoken delta document\"}\n",
         ),
     ];
-    let variants: [(&str, &[&str]); 3] = [
-        ("off", &[]),
-        ("f1", &["FSFS_EXP_F1"]),
-        (
-            "f1+c1a+c1b",
-            &["FSFS_EXP_F1", "FSFS_EXP_C1A", "FSFS_EXP_C1B"],
-        ),
+    let variants: [(&str, &[&str]); 2] = [
+        ("default", &[]),
+        ("c1a+c1b", &["FSFS_EXP_C1A", "FSFS_EXP_C1B"]),
     ];
+    let base_generation = {
+        copy_dir(&base, &fixture.store);
+        let id = fixture.current_generation();
+        fs::rename(&fixture.store, folder.join("probe")).expect("set the probe copy aside");
+        base.join("generations").join(id)
+    };
+    let base_files = digests(&base_generation);
     for (command, args, input) in cases {
-        let mut runs = Vec::new();
+        let mut outputs = Vec::new();
         for (label, switches) in variants {
             copy_dir(&base, &fixture.store);
             let timing = folder.join(format!("timing-f1-{command}-{label}.jsonl"));
@@ -1040,55 +1043,96 @@ fn f1_generation_matches_switch_off() {
             let output = execute_with_input(child.env(TIMING_ENV, &timing), input);
             let generation = generation_of(&json_output(&output));
             let files = digests(&generation);
-            let hits = fixture.search_hits();
             for stage in ["copy_candidate", "seal_hash", "admit_hash"] {
                 for line in stage_lines(&timing, stage) {
                     eprintln!("f1 {command} {label} {line}");
                 }
             }
-            if !switches.is_empty() {
-                // Round trip with F1 still on for the reader, then with nothing set.
-                let names = fixture.hit_names(switches);
-                assert!(!names.is_empty(), "{command} {label}");
-                let again = execute(&mut fixture.command("delete", &["beta.md"]));
+            // The vector tier is reproducible: its bytes are the ones the
+            // serial, byte-copying path wrote at 0739334b.
+            for (name, expected) in COPY_VECTOR_DIGESTS
+                .iter()
+                .filter(|(case, _, _)| *case == command)
+                .map(|(_, name, digest)| (name, digest))
+            {
                 assert_eq!(
-                    json_output(&again)["data"]["deleted"],
-                    1,
-                    "{command} {label}"
-                );
-                let after = fixture.search_hits();
-                assert!(!after.is_empty(), "{command} {label}");
-                assert!(
-                    after.iter().all(|(path, _)| !path.ends_with("beta.md")),
-                    "{command} {label}: {after:?}"
+                    files.get(*name).map(|digest| hex(digest)).as_deref(),
+                    Some(*expected),
+                    "{command} {label}: {name}"
                 );
             }
+            // Quill segment names are random per index, so they are checked
+            // against the predecessor: a segment it kept is byte-identical.
+            for (name, digest) in &files {
+                if let Some(before) = base_files.get(name)
+                    && name.ends_with(".fslx")
+                {
+                    assert_eq!(digest, before, "{command} {label}: {name} changed");
+                }
+            }
+            // Round trip.
+            let names = fixture.hit_names(&[]);
+            match command {
+                "delete" => assert!(!names.contains(&"alpha.md".to_owned()), "{names:?}"),
+                _ => assert!(names.contains(&"delta.md".to_owned()), "{names:?}"),
+            }
+            let again = execute(&mut fixture.command("delete", &["beta.md"]));
+            assert_eq!(
+                json_output(&again)["data"]["deleted"],
+                1,
+                "{command} {label}"
+            );
+            let after = fixture.search_hits();
+            assert!(!after.is_empty(), "{command} {label}");
+            assert!(
+                after.iter().all(|(path, _)| !path.ends_with("beta.md")),
+                "{command} {label}: {after:?}"
+            );
             fs::rename(&fixture.store, folder.join(format!("f1-{command}-{label}")))
                 .expect("set the mutated store aside");
             let mut output = normalized(&output.stdout, &folder);
             if let Some(data) = output["data"].as_object_mut() {
                 data.retain(|key, _| !key.ends_with("_elapsed_ms"));
             }
-            runs.push((label, output, files, hits));
+            outputs.push(output);
         }
-        let (_, off_output, off_files, off_hits) = &runs[0];
-        for (label, output, files, hits) in &runs[1..] {
-            assert_eq!(output, off_output, "{command} {label}: output");
-            assert_eq!(hits, off_hits, "{command} {label}: search results");
-            assert_eq!(
-                files.keys().collect::<Vec<_>>(),
-                off_files.keys().collect::<Vec<_>>(),
-                "{command} {label}: file names"
-            );
-            for (name, digest) in files {
-                assert!(
-                    off_files[name] == *digest || RUN_SPECIFIC.contains(&name.as_str()),
-                    "{command} {label}: {name} differs from the switch-off generation"
-                );
-            }
-        }
+        assert!(
+            outputs.windows(2).all(|pair| pair[0] == pair[1]),
+            "{command}: outputs differ"
+        );
     }
 }
+
+/// Lowercase hex of a digest.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// SHA-256 of the vector tier after each mutation of the semantic fixture,
+/// written by the serial byte-copying path at 0739334b (identical in two
+/// fixture builds, and equal there to the F1, C1a and C1b runs).
+const COPY_VECTOR_DIGESTS: [(&str, &str, &str); 4] = [
+    (
+        "delete",
+        "vector/index.fsvi",
+        "643a4790bb54dacce626b72518d2d35e48a0b5e9c4adaf6ae7cc8eff9b35eca2",
+    ),
+    (
+        "delete",
+        "vector/index.fsvi.fec",
+        "4417e1e9e85b8347a6ed57927e3aa94e6d732315d7345887d1ca3e0b90fac144",
+    ),
+    (
+        "append-batch",
+        "vector/index.fsvi",
+        "fdd3de5db56834745f504c4ca2dd5b471a03fefc9c433aad88294c04873e9f53",
+    ),
+    (
+        "append-batch",
+        "vector/index.fsvi.fec",
+        "120bf9faa6bdb8dde3514054c41900548ee0783756e19a4cf815405ae3cd5759",
+    ),
+];
 
 impl Fixture {
     /// Every hit for `query` as (path, score), in ranked order, from a process

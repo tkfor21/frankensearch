@@ -1317,9 +1317,6 @@ pub(super) fn rewritten_by_mutation(enabled: bool) -> Rewritten {
 struct CopyPlan {
     skip: Vec<PathBuf>,
     clone: Vec<PathBuf>,
-    /// Experiment F1: run each directory's read-back and clone hashing on
-    /// rayon's pool (see [`PendingCheck`]).
-    parallel_checks: bool,
 }
 
 impl CopyPlan {
@@ -1335,20 +1332,8 @@ impl CopyPlan {
                 .iter()
                 .map(|path| destination.join(path))
                 .collect(),
-            parallel_checks: false,
         }
     }
-
-    /// Set experiment F1 for this copy; read from the switch by the callers.
-    fn with_parallel_checks(mut self, parallel_checks: bool) -> Self {
-        self.parallel_checks = parallel_checks;
-        self
-    }
-}
-
-/// Whether experiment F1 (`FSFS_EXP_F1=1`) is on.
-fn f1_enabled() -> bool {
-    frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::F1)
 }
 
 /// [`copy_selected_generation`] that leaves out or clones the files a
@@ -1393,7 +1378,7 @@ pub(super) fn copy_selected_generation_except(
         ));
     }
     let mut stats = CopyStats::for_candidate(crate::generation_store::candidate_plain_flush());
-    let plan = CopyPlan::new(destination, rewritten).with_parallel_checks(f1_enabled());
+    let plan = CopyPlan::new(destination, rewritten);
     copy_tree_with(cx, predecessor.path(), destination, 0, &mut stats, &plan)?;
     stats.confirm(cx, store, &predecessor, destination)?;
     sentinel.index_root = destination.display().to_string();
@@ -1736,8 +1721,7 @@ fn copy_tree(
     depth: usize,
     stats: &mut CopyStats,
 ) -> SearchResult<()> {
-    let plan = CopyPlan::default().with_parallel_checks(f1_enabled());
-    copy_tree_with(cx, source, destination, depth, stats, &plan)
+    copy_tree_with(cx, source, destination, depth, stats, &CopyPlan::default())
 }
 
 fn copy_tree_with(
@@ -1758,17 +1742,17 @@ fn copy_tree_with(
     entries.sort_by_key(std::fs::DirEntry::file_name);
     let mut pending = Vec::new();
     let copied = copy_entries(cx, entries, destination, depth, stats, plan, &mut pending);
-    // F1: the checks deferred for files before a failing entry still run
-    // first, so the error is the one the serial copy would have returned.
+    // The checks deferred for files before a failing entry still run first,
+    // so the error is the first failure in entry order.
     finish_pending_checks(cx, &mut pending, stats)?;
     copied?;
     stats.sync(&File::open(destination)?)?;
     Ok(())
 }
 
-/// The entry loop of [`copy_tree_with`]. With `plan.parallel_checks` a copied
-/// file's read-only check is queued in `pending` instead of run in place, and
-/// the queue is drained before any subdirectory is entered.
+/// The entry loop of [`copy_tree_with`]. A copied file's read-only check is
+/// queued in `pending`, and the queue is drained (on rayon's pool) before any
+/// subdirectory is entered.
 fn copy_entries(
     cx: &Cx,
     entries: Vec<fs::DirEntry>,
@@ -1811,7 +1795,7 @@ fn copy_entries(
             copy_tree_with(cx, &entry.path(), &target, depth + 1, stats, plan)?;
         } else if plan.skip.contains(&target) {
             stats.skipped += 1;
-        } else if plan.parallel_checks {
+        } else {
             let clone = if plan.clone.contains(&target) {
                 Some(clone_file as CloneFn)
             } else {
@@ -1820,17 +1804,13 @@ fn copy_entries(
                 ))
             };
             copy_file_deferred(cx, &entry.path(), &target, stats, clone, pending)?;
-        } else if plan.clone.contains(&target) {
-            copy_file_with(cx, &entry.path(), &target, stats, Some(clone_file))?;
-        } else {
-            copy_file(cx, &entry.path(), &target, stats)?;
         }
     }
     Ok(())
 }
 
-/// A copied file's remaining read-only work, deferred by experiment F1 so a
-/// directory's files are checked on rayon's pool. Every write and flush stays
+/// A copied file's remaining read-only work, deferred so a directory's files
+/// are checked on rayon's pool. Every write and flush stays
 /// on the calling thread: the byte copy and its `sync_all` run before the
 /// check is queued, and a clone's `sync_all` runs after its check returns.
 #[derive(Debug)]
@@ -1886,7 +1866,7 @@ impl PendingCheck {
 
 /// Run the queued checks in parallel, then, in queue order on this thread,
 /// sync each clone and record each file. The first failing check in queue
-/// order is the error, as in the serial copy.
+/// order is the error.
 fn finish_pending_checks(
     cx: &Cx,
     pending: &mut Vec<PendingCheck>,
@@ -1914,7 +1894,7 @@ fn finish_pending_checks(
     Ok(())
 }
 
-/// [`copy_file_with`] that queues the file's read-only check (experiment F1).
+/// [`copy_file_with`] that queues the file's read-only check.
 fn copy_file_deferred(
     cx: &Cx,
     source: &Path,
@@ -2523,13 +2503,8 @@ mod copy_tests {
         BTreeMap<String, Vec<u8>>,
     );
 
-    /// Run one copy with experiment F1 on or off.
-    fn f1_copy(
-        names: &[String],
-        clone: &[&str],
-        symlink_at: Option<&str>,
-        parallel: bool,
-    ) -> F1Copy {
+    /// Run one copy (parallel checks) of a tree whose files hold their own names.
+    fn f1_copy(names: &[String], clone: &[&str], symlink_at: Option<&str>) -> F1Copy {
         let parent = tempfile::tempdir().unwrap();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let (source, destination) = inventory_fixture(parent.path(), &names);
@@ -2539,8 +2514,7 @@ mod copy_tests {
         let plan = CopyPlan {
             clone: clone.iter().map(|name| destination.join(name)).collect(),
             ..CopyPlan::default()
-        }
-        .with_parallel_checks(parallel);
+        };
         let mut stats = CopyStats::default();
         let mut outcome = Ok(());
         run_test_with_cx(|cx| {
@@ -2571,11 +2545,27 @@ mod copy_tests {
         (outcome, copied, files)
     }
 
-    /// Experiment F1: the copy's results, recorded files and error equal the
-    /// serial copy's on trees of 1, 2 and 200 files (with a subdirectory and
-    /// clones in the large one).
+    /// What a copy of `names` (each file holding its own name) must record:
+    /// path, length and SHA-256 of each, sorted by path.
+    fn f1_expected(names: &[String]) -> Vec<(PathBuf, u64, [u8; 32])> {
+        let mut expected: Vec<_> = names
+            .iter()
+            .map(|name| {
+                (
+                    PathBuf::from(name),
+                    name.len() as u64,
+                    <[u8; 32]>::from(Sha256::digest(name.as_bytes())),
+                )
+            })
+            .collect();
+        expected.sort();
+        expected
+    }
+
+    /// The parallel-checked copy records and writes every file of trees of
+    /// 1, 2 and 200 files (with a subdirectory and clones in the large one).
     #[test]
-    fn f1_parallel_copy_checks_match_serial() {
+    fn f1_parallel_copy_checks_record_every_file() {
         for count in [1_usize, 2, 200] {
             let names: Vec<String> = (0..count)
                 .map(|n| {
@@ -2591,21 +2581,28 @@ mod copy_tests {
             } else {
                 &[]
             };
-            let serial = f1_copy(&names, clone, None, false);
-            let parallel = f1_copy(&names, clone, None, true);
-            assert_eq!(serial.0, Ok(()), "{count}");
-            assert_eq!(serial.1.len(), count, "{count}");
-            assert_eq!(serial.2.len(), count, "{count}");
-            assert_eq!(parallel, serial, "{count} files");
+            let (outcome, mut copied, files) = f1_copy(&names, clone, None);
+            assert_eq!(outcome, Ok(()), "{count}");
+            copied.sort();
+            assert_eq!(copied, f1_expected(&names), "{count} files recorded");
+            let expected_files: BTreeMap<String, Vec<u8>> = names
+                .iter()
+                .map(|name| (name.clone(), name.as_bytes().to_vec()))
+                .collect();
+            assert_eq!(files, expected_files, "{count} files written");
         }
-        // A symlink stops the copy at its sorted position: the same error, and
-        // every file before it recorded (checked) exactly as the serial copy.
+        // A symlink stops the copy at its sorted position, after every file
+        // before it was checked and recorded.
         let names: Vec<String> = (0..20).map(|n| format!("file-{n:03}")).collect();
-        let serial = f1_copy(&names, &["file-003"], Some("file-010-link"), false);
-        let parallel = f1_copy(&names, &["file-003"], Some("file-010-link"), true);
-        assert!(serial.0.is_err());
-        assert_eq!(serial.1.len(), 11);
-        assert_eq!(parallel, serial);
+        let (outcome, mut copied, _) = f1_copy(&names, &["file-003"], Some("file-010-link"));
+        assert!(
+            outcome
+                .as_ref()
+                .is_err_and(|error| error.contains("symlink")),
+            "{outcome:?}"
+        );
+        copied.sort();
+        assert_eq!(copied, f1_expected(&names[..=10]));
     }
 
     #[test]
