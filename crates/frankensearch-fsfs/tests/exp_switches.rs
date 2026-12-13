@@ -699,9 +699,10 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     assert_eq!(read, 0, "a matching receipt must spare every read");
 
     // A C2 mutation admits its predecessor from the primed receipt, so every
-    // admission of the predecessor reads nothing, and the receipt's hits serve
-    // the in-process memo, so retention never re-reads the predecessor. It
-    // records the new generation's receipt at seal.
+    // admission of the predecessor reads nothing. Receipt hits are NOT put
+    // in the in-process memo (only real reads are), so retention's plain
+    // verification reads the predecessor's files itself, once. It records
+    // the new generation's receipt at seal.
     //
     // Retention does re-admit the successor it just sealed. Whether those
     // files are read again depends on whether their ctimes had settled
@@ -740,20 +741,27 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
         .unwrap_or_else(|| panic!("generation_id: {deleted}"))
         .to_owned();
     assert_eq!(successor, fixture.current_generation());
-    // Every byte retention reads is read by its one admission of the selected
-    // successor, and at most the successor's files once: never the predecessor.
+    // Retention reads in its one admission of the selected successor (at
+    // most the successor's files once) and, outside it, the predecessor's
+    // files a receipt served: more than nothing, at most all of them once.
     let successor_bytes = generation_bytes(&fixture.store.join("generations").join(&successor));
     eprintln!(
         "C2 delete: successor {successor_bytes} bytes, predecessor {predecessor_bytes} bytes"
     );
-    assert_eq!(
-        retention[0], *retention_admit,
-        "retention read outside its admission of the successor"
+    assert!(
+        *retention_admit <= successor_bytes,
+        "retention's admission read {retention_admit} bytes, more than the successor's {successor_bytes}"
+    );
+    let outside = retention[0]
+        .checked_sub(*retention_admit)
+        .expect("retention reads include its admission's");
+    assert!(
+        outside > 0,
+        "retention trusted receipt-served digests without reading the predecessor"
     );
     assert!(
-        retention[0] <= successor_bytes,
-        "retention read {} bytes, more than the successor's {successor_bytes} (predecessor {predecessor_bytes})",
-        retention[0]
+        outside <= predecessor_bytes,
+        "retention read {outside} bytes outside its admission, more than the predecessor's {predecessor_bytes}"
     );
     let receipt = fixture.receipts().join(format!("{successor}.v1"));
     assert!(receipt.is_file(), "seal wrote no receipt");
