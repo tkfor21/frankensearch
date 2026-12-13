@@ -1894,7 +1894,7 @@ pub fn plan_tier_merge(
 /// `balanced` is experiment E3 ([`crate::config::QuillConfig::balanced_tier_merges`]):
 /// a window in which one source outweighs all the others together, in file
 /// bytes, is skipped, unless the manifest holds more than
-/// [`crate::config::BALANCED_TIER_MERGE_CAP_FANOUTS`]` * fanout` segments.
+/// [`crate::config::BALANCED_TIER_MERGE_CAP_FANOUTS`] times `fanout` segments.
 pub(crate) fn plan_tier_merge_with_fit(
     segments: &[ManifestSegment],
     policy: TierMergePolicy,

@@ -30629,6 +30629,116 @@ mod tests {
         });
     }
 
+    async fn e3_commit_one(cx: &Cx, writer: &QuillIndex, name: String, text: &str) {
+        LexicalWrite::index_document(writer, cx, &IndexableDocument::new(name, text))
+            .await
+            .expect("stage one-document segment");
+        LexicalWrite::commit(writer, cx)
+            .await
+            .expect("publish one-document segment");
+    }
+
+    /// Experiment E3 workload: one large segment, then one-document commits
+    /// with deletes aimed at both the large segment and the small ones, then
+    /// more one-document commits so tier merges run over the tombstoned
+    /// segments. Returns the sorted live ids per query, the live count, and
+    /// the final segment docid ranges.
+    async fn e3_delete_workload(
+        cx: &Cx,
+        directory: &Path,
+        balanced_tier_merges: bool,
+    ) -> (Vec<Vec<String>>, u64, Vec<(u64, u64)>) {
+        let config = QuillConfig {
+            tier_fanout: 4,
+            balanced_tier_merges,
+            ..deterministic_config()
+        };
+        let writer = QuillIndex::create(cx, directory, config)
+            .await
+            .expect("create E3 delete fixture");
+        let filler = "filler ".repeat(40);
+        for ordinal in 0..40 {
+            LexicalWrite::index_document(
+                &writer,
+                cx,
+                &IndexableDocument::new(format!("big-{ordinal}"), format!("shared alpha {filler}")),
+            )
+            .await
+            .expect("stage large-segment document");
+        }
+        LexicalWrite::commit(&writer, cx)
+            .await
+            .expect("publish the large segment");
+        for ordinal in 0..12 {
+            e3_commit_one(cx, &writer, format!("small-{ordinal}"), "shared beta").await;
+        }
+        for id in ["big-3", "big-17", "small-2", "small-5"] {
+            assert!(
+                writer.delete_document(cx, id).await.expect("delete"),
+                "{id} was live"
+            );
+        }
+        for ordinal in 0..12 {
+            e3_commit_one(cx, &writer, format!("late-{ordinal}"), "shared gamma").await;
+        }
+        let mut ids = Vec::new();
+        let mut live = 0;
+        for query in ["shared", "alpha", "beta", "gamma"] {
+            let page = writer
+                .search_paginated(cx, query, 500, 0, true)
+                .expect("E3 fixture query");
+            live = page.doc_count;
+            let mut names: Vec<String> = page
+                .hits
+                .iter()
+                .map(|hit| hit.document_id.clone())
+                .collect();
+            names.sort();
+            ids.push(names);
+        }
+        let ranges = writer
+            .search_snapshot()
+            .expect("E3 fixture snapshot")
+            .keeper_snapshot()
+            .loaded_manifest()
+            .manifest
+            .segments
+            .iter()
+            .map(|segment| (segment.docid_lo, segment.docid_hi))
+            .collect();
+        (ids, live, ranges)
+    }
+
+    /// Experiment E3 must not change which documents are live: deletes aimed
+    /// at the segment it declines to re-merge, and at the small segments it
+    /// merges among themselves, stay applied through every later merge.
+    #[test]
+    fn e3_balanced_merges_keep_deletes_applied() {
+        run_with_cx(|cx| async move {
+            let ordinary_dir = tempfile::tempdir().expect("ordinary fixture directory");
+            let balanced_dir = tempfile::tempdir().expect("balanced fixture directory");
+            let (ordinary_ids, ordinary_live, ordinary_ranges) =
+                e3_delete_workload(&cx, ordinary_dir.path(), false).await;
+            let (balanced_ids, balanced_live, balanced_ranges) =
+                e3_delete_workload(&cx, balanced_dir.path(), true).await;
+
+            assert_ne!(
+                ordinary_ranges, balanced_ranges,
+                "the workload never reached a window E3 skips"
+            );
+            assert_eq!(balanced_live, 40 + 12 + 12 - 4);
+            assert_eq!(balanced_live, ordinary_live);
+            assert_eq!(balanced_ids, ordinary_ids);
+            assert_eq!(balanced_ids[0].len(), 60);
+            for deleted in ["big-3", "big-17", "small-2", "small-5"] {
+                assert!(
+                    balanced_ids.iter().flatten().all(|id| id != deleted),
+                    "{deleted} reappeared with E3 on"
+                );
+            }
+        });
+    }
+
     #[test]
     fn snapshot_term_statistics_allocation_failure_refuses_before_dictionary_work() {
         run_with_cx(|cx| async move {
