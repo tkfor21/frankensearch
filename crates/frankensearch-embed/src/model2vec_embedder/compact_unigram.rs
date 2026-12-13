@@ -841,7 +841,17 @@ pub(super) fn is_unigram_tokenizer(content: &str) -> bool {
 pub(super) const COMPILED_TOKENIZER_FILENAME: &str = ".tokenizer.compiled.v1";
 
 const COMPILED_MAGIC: &[u8; 8] = b"FSUTOK01";
-/// Magic, source SHA-256, payload SHA-256, payload length.
+/// Who wrote a compiled cache. A hit skips `PieceTrie::matches_vocab`, so a
+/// cache must never outlive the code that built it: the crate version
+/// changes on every release, and the trailing revision MUST be bumped by any
+/// change to `encode_compiled_tokenizer`, `load_compiled_tokenizer`,
+/// `PieceTrie::build` or the compact model's segmentation.
+const COMPILED_BUILDER: &str = concat!(
+    "frankensearch-embed/",
+    env!("CARGO_PKG_VERSION"),
+    "/compact-unigram/r1"
+);
+/// Magic, cache key (see [`compiled_key`]), payload SHA-256, payload length.
 const COMPILED_HEADER_BYTES: usize = 8 + 32 + 32 + 8;
 /// Read ceiling for the cache; the real potion cache is about 30 MB.
 const MAX_COMPILED_BYTES: usize = 1 << 30;
@@ -871,9 +881,29 @@ impl Drop for PrebuiltModelGuard {
     }
 }
 
+/// The key a compiled cache is stored and looked up under: the SHA-256 of
+/// the `tokenizer.json` bytes bound to the builder identity, so a cache from
+/// other source bytes or from another builder is never served.
+fn compiled_key(builder: &str, source_sha256: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(builder.as_bytes());
+    hasher.update([0]);
+    hasher.update(source_sha256);
+    hasher.finalize().into()
+}
+
 /// Encode the compiled cache of a tokenizer that was just built from
 /// `content` (whose SHA-256 is `source_sha256`) through the ordinary path.
 pub(super) fn encode_compiled_tokenizer(
+    source_sha256: &[u8; 32],
+    content: &str,
+    tokenizer: &CompactUnigramTokenizer,
+) -> Option<Vec<u8>> {
+    encode_compiled_tokenizer_by(COMPILED_BUILDER, source_sha256, content, tokenizer)
+}
+
+pub(super) fn encode_compiled_tokenizer_by(
+    builder: &str,
     source_sha256: &[u8; 32],
     content: &str,
     tokenizer: &CompactUnigramTokenizer,
@@ -925,7 +955,7 @@ pub(super) fn encode_compiled_tokenizer(
 
     let mut out = Vec::with_capacity(COMPILED_HEADER_BYTES.checked_add(payload.len())?);
     out.extend_from_slice(COMPILED_MAGIC);
-    out.extend_from_slice(source_sha256);
+    out.extend_from_slice(&compiled_key(builder, source_sha256));
     let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
     out.extend_from_slice(&payload_sha256);
     out.extend_from_slice(&u64::try_from(payload.len()).ok()?.to_le_bytes());
@@ -972,9 +1002,10 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Load the compiled cache at `path` if it was built from a `tokenizer.json`
-/// whose SHA-256 is `source_sha256` and its payload checksum holds; `None`
-/// (the caller builds normally) on any mismatch, damage or I/O error.
+/// Load the compiled cache at `path` if this builder wrote it from a
+/// `tokenizer.json` whose SHA-256 is `source_sha256` and its payload
+/// checksum holds; `None` (the caller builds normally) on any mismatch,
+/// damage or I/O error.
 pub(super) fn load_compiled_tokenizer(
     path: &Path,
     source_sha256: &[u8; 32],
@@ -982,7 +1013,7 @@ pub(super) fn load_compiled_tokenizer(
     let bytes = PieceTrie::read_sidecar(path, MAX_COMPILED_BYTES)?;
     if bytes.len() < COMPILED_HEADER_BYTES
         || &bytes[0..8] != COMPILED_MAGIC
-        || &bytes[8..40] != source_sha256.as_slice()
+        || bytes[8..40] != compiled_key(COMPILED_BUILDER, source_sha256)
     {
         return None;
     }
