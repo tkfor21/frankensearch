@@ -204,7 +204,7 @@ pub struct Model2VecEmbedder {
     /// `HuggingFace` tokenizer (compact model for a Unigram vocabulary).
     tokenizer: Model2VecTokenizer,
     /// Flat embedding matrix: `embeddings[token_id * dim .. (token_id + 1) * dim]`.
-    embeddings: EmbeddingMatrix,
+    embeddings: Vec<f32>,
     /// Output dimensionality.
     dimensions: usize,
     /// Vocabulary size (number of rows in the embedding matrix).
@@ -376,23 +376,19 @@ impl Model2VecEmbedder {
         name: &str,
         identity: EmbeddingIdentityBundleV1,
     ) -> SearchResult<Self> {
-        // Experiments B3a and B3b: the one place each switch is read.
-        let map_matrix = frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::B3a);
+        // Experiment B3b: the one place the switch is read.
         let compiled_tokenizer =
             frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::B3b);
-        Self::load_preverified_with(model_dir, name, identity, map_matrix, compiled_tokenizer)
+        Self::load_preverified_with(model_dir, name, identity, compiled_tokenizer)
     }
 
-    /// [`Self::load_preverified`] with the experiments chosen by the caller:
-    /// `map_matrix` maps the tensor read-only where that is possible
-    /// (experiment B3a) instead of reading it into the heap;
-    /// `compiled_tokenizer` loads the tokenizer through its compiled cache
-    /// (experiment B3b).
+    /// [`Self::load_preverified`] with the tokenizer path chosen by the
+    /// caller: `compiled_tokenizer` loads the tokenizer through its compiled
+    /// cache (experiment B3b).
     fn load_preverified_with(
         model_dir: &Path,
         name: &str,
         mut identity: EmbeddingIdentityBundleV1,
-        map_matrix: bool,
         compiled_tokenizer: bool,
     ) -> SearchResult<Self> {
         // Validate required files exist
@@ -501,19 +497,17 @@ impl Model2VecEmbedder {
         // identity — has already run, so no borrowed or decoded bytes can
         // outlive a failed admission.
         let stream_started = Instant::now();
-        let embeddings =
-            located
-                .into_matrix(map_matrix)
-                .map_err(|e| SearchError::ModelLoadFailed {
-                    path: safetensors_path,
-                    source: e.into(),
-                })?;
+        let embeddings = located
+            .read_values()
+            .map_err(|e| SearchError::ModelLoadFailed {
+                path: safetensors_path,
+                source: e.into(),
+            })?;
         let matrix_stream_ms = elapsed_ms(stream_started);
         tracing::debug!(
             model = name,
             matrix_stream_ms,
             values = embeddings.len(),
-            mapped = embeddings.is_mapped(),
             "Model2Vec matrix streamed"
         );
 
@@ -1112,126 +1106,6 @@ impl SafetensorsF32Matrix {
                 },
             )?;
         Ok(values)
-    }
-
-    /// The matrix as storage the embedder can use: with `map` (experiment
-    /// B3a), a read-only mapping of the tensor where one is possible; in every
-    /// other case, and whenever mapping fails, the streamed [`Self::read_values`].
-    fn into_matrix(self, map: bool) -> Result<EmbeddingMatrix, String> {
-        if map
-            && let Some(mapped) = MappedF32Matrix::map(&self.file, self.data_start, self.byte_len)
-        {
-            return Ok(EmbeddingMatrix::Mapped(mapped));
-        }
-        self.read_values().map(EmbeddingMatrix::Owned)
-    }
-}
-
-/// Storage of the embedding matrix: decoded into the heap (the default), or a
-/// read-only mapping of the model file (experiment B3a). Both expose the same
-/// `&[f32]`, so the embedding code cannot tell them apart.
-enum EmbeddingMatrix {
-    Owned(Vec<f32>),
-    Mapped(MappedF32Matrix),
-}
-
-impl EmbeddingMatrix {
-    fn as_slice(&self) -> &[f32] {
-        match self {
-            Self::Owned(values) => values,
-            Self::Mapped(mapped) => mapped.as_slice(),
-        }
-    }
-
-    const fn is_mapped(&self) -> bool {
-        matches!(self, Self::Mapped(_))
-    }
-}
-
-impl std::ops::Deref for EmbeddingMatrix {
-    type Target = [f32];
-
-    fn deref(&self) -> &[f32] {
-        self.as_slice()
-    }
-}
-
-/// Tests poke rows of owned matrices; a mapping is read-only.
-#[cfg(test)]
-impl std::ops::DerefMut for EmbeddingMatrix {
-    fn deref_mut(&mut self) -> &mut [f32] {
-        match self {
-            Self::Owned(values) => values,
-            Self::Mapped(_) => panic!("a mapped embedding matrix is read-only"),
-        }
-    }
-}
-
-#[cfg(test)]
-impl From<Vec<f32>> for EmbeddingMatrix {
-    fn from(values: Vec<f32>) -> Self {
-        Self::Owned(values)
-    }
-}
-
-/// A read-only mapping of an F32 tensor inside a safetensors file
-/// (experiment B3a). Built only on little-endian targets, where the stored
-/// little-endian bytes ARE the in-memory `f32` values, so the view is
-/// bit-identical to what [`SafetensorsF32Matrix::read_values`] decodes.
-struct MappedF32Matrix {
-    map: memmap2::Mmap,
-    values: usize,
-}
-
-// The one unsafe site of experiment B3a (AGENTS.md: read-only `memmap2`
-// mappings are an allowed class). Safety argument:
-// - The file was opened read-only (`File::open`) and the mapping is read-only
-//   (`Mmap`, never `MmapMut`), so nothing in this process can write through it.
-// - The `&[f32]` view borrows `self`, so it cannot outlive the mapping; the
-//   mapping lives as long as the embedder that owns it.
-// - The view is built only when the mapped bytes start 4-byte aligned and the
-//   length is a whole number of `f32`s, and every bit pattern is a valid `f32`.
-// - Another process rewriting the file would change what we read: model files
-//   are verified artifacts in the model cache, admitted by receipt (size,
-//   mtime, ctime, device, inode) just before this load, and replaced only by
-//   rename, which leaves this mapping on the old inode. A file truncated in
-//   place underneath a live mapping would fault (SIGBUS) on the next access to
-//   a page past the new end; that is the accepted risk of this class, the same
-//   as the index's mapped FSVI reads.
-#[allow(unsafe_code)]
-impl MappedF32Matrix {
-    /// Map `byte_len` bytes at `data_start`, or `None` (caller falls back to
-    /// reading) on a big-endian target, an unaligned tensor or any map error.
-    fn map(file: &File, data_start: u64, byte_len: usize) -> Option<Self> {
-        if cfg!(target_endian = "big") || data_start % 4 != 0 || byte_len % 4 != 0 {
-            return None;
-        }
-        // SAFETY: see the comment on this impl block.
-        let map = unsafe {
-            memmap2::MmapOptions::new()
-                .offset(data_start)
-                .len(byte_len)
-                .map(file)
-        }
-        .ok()?;
-        if map.len() != byte_len || map.as_ptr().align_offset(std::mem::align_of::<f32>()) != 0 {
-            return None;
-        }
-        // A query touches a handful of rows; do not read ahead around them.
-        #[cfg(unix)]
-        let _ = map.advise(memmap2::Advice::Random);
-        Some(Self {
-            map,
-            values: byte_len / 4,
-        })
-    }
-
-    // The pointer's 4-byte alignment is checked in `map`.
-    #[allow(clippy::cast_ptr_alignment)]
-    fn as_slice(&self) -> &[f32] {
-        // SAFETY: see the comment on this impl block; alignment and length
-        // were checked in `map`, and the mapping is never mutated.
-        unsafe { std::slice::from_raw_parts(self.map.as_ptr().cast::<f32>(), self.values) }
     }
 }
 
@@ -2875,7 +2749,7 @@ mod tests {
             tokenizer: Model2VecTokenizer::Library(
                 Tokenizer::from_file(dir.join("tokenizer.json")).unwrap(),
             ),
-            embeddings: expected.into(),
+            embeddings: expected,
             dimensions,
             vocab_size,
             name: DEFAULT_MODEL_NAME.to_owned(),
@@ -3023,7 +2897,7 @@ mod tests {
 
         let reference = Model2VecEmbedder {
             tokenizer: Model2VecTokenizer::Library(incumbent_tokenizer),
-            embeddings: expected_matrix.into(),
+            embeddings: expected_matrix,
             dimensions,
             vocab_size,
             name: DEFAULT_MODEL_NAME.to_owned(),
@@ -3220,18 +3094,9 @@ mod tests {
         );
     }
 
-    fn b3a_load(dir: &Path, map: bool) -> Model2VecEmbedder {
-        Model2VecEmbedder::load_preverified_with(
-            dir,
-            "b3a",
-            EmbeddingIdentityBundleV1::explicit_test_model("b3a", 1),
-            map,
-            false,
-        )
-        .unwrap()
-    }
-
-    const B3A_TEXTS: [&str; 7] = [
+    /// Edge-case texts checked against the real model in addition to the
+    /// conformance texts.
+    const EDGE_TEXTS: [&str; 7] = [
         "hello world",
         "semantic search finds related ideas",
         "identifier fsvi_v2",
@@ -3240,77 +3105,6 @@ mod tests {
         "totally-unseen-token",
         "",
     ];
-
-    /// Experiment B3a: a mapped matrix gives the same matrix bits and the
-    /// same embedding bits as the owned one.
-    #[test]
-    fn b3a_mapped_matrix_matches_owned() {
-        let dir = tempfile::tempdir().unwrap();
-        create_test_model(dir.path(), 12, 8);
-        let owned = b3a_load(dir.path(), false);
-        let mapped = b3a_load(dir.path(), true);
-        assert!(!owned.embeddings.is_mapped());
-        assert_eq!(
-            mapped.embeddings.is_mapped(),
-            cfg!(target_endian = "little")
-        );
-        assert_f32_bits_eq(&mapped.embeddings, &owned.embeddings, "B3a matrix bits");
-        for text in B3A_TEXTS {
-            assert_f32_bits_eq(
-                &mapped.embed_sync(text).unwrap(),
-                &owned.embed_sync(text).unwrap(),
-                "B3a embedding bits",
-            );
-        }
-        let batch: Vec<&str> = B3A_TEXTS.to_vec();
-        assert_eq!(
-            mapped.embed_batch_sync(&batch).unwrap(),
-            owned.embed_batch_sync(&batch).unwrap()
-        );
-    }
-
-    /// Experiment B3a: a tensor whose bytes do not start 4-byte aligned in the
-    /// file is read into the heap, never mapped, and decodes the same values.
-    #[test]
-    fn b3a_misaligned_tensor_falls_back_to_the_owned_read() {
-        let dir = tempfile::tempdir().unwrap();
-        create_test_model(dir.path(), 12, 8);
-        let aligned = b3a_load(dir.path(), false);
-        // The same matrix behind a header padded so the data starts at an
-        // odd offset (JSON permits trailing spaces).
-        let mut header =
-            br#"{"embeddings":{"dtype":"F32","shape":[12,8],"data_offsets":[0,384]}}"#.to_vec();
-        while (8 + header.len()) % 4 != 1 {
-            header.push(b' ');
-        }
-        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-        bytes.extend_from_slice(&header);
-        for value in aligned.embeddings.iter() {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        fs::write(dir.path().join("model.safetensors"), &bytes).unwrap();
-
-        let located = SafetensorsF32Matrix::locate(&dir.path().join("model.safetensors")).unwrap();
-        assert_eq!(located.data_start % 4, 1);
-        assert!(
-            MappedF32Matrix::map(&located.file, located.data_start, located.byte_len).is_none(),
-            "a misaligned tensor must not be mapped"
-        );
-        let fallback = b3a_load(dir.path(), true);
-        assert!(!fallback.embeddings.is_mapped());
-        assert_f32_bits_eq(
-            &fallback.embeddings,
-            &aligned.embeddings,
-            "B3a fallback bits",
-        );
-        for text in B3A_TEXTS {
-            assert_f32_bits_eq(
-                &fallback.embed_sync(text).unwrap(),
-                &aligned.embed_sync(text).unwrap(),
-                "B3a fallback embedding bits",
-            );
-        }
-    }
 
     fn b3b_unigram_tokenizer_json(score_of_ab: f64) -> String {
         let pieces = [
@@ -3535,7 +3329,7 @@ mod tests {
             "B3b from_file: off cold {off_cold_ms:.1} ms, off warm {off_warm_ms:.1} ms, compiled build {cold_ms:.1} ms, compiled hit {warm_ms:.1} ms"
         );
         let mut texts: Vec<&str> = crate::model_manifest::MODEL_CONFORMANCE_TEXTS_V1.to_vec();
-        texts.extend(B3A_TEXTS);
+        texts.extend(EDGE_TEXTS);
         texts.extend(B3B_TEXTS);
         for text in texts {
             let expected = off.encode_fast(text, false).unwrap();
@@ -3549,44 +3343,16 @@ mod tests {
         }
         let identity = || EmbeddingIdentityBundleV1::explicit_test_model("b3b", 1);
         let plain =
-            Model2VecEmbedder::load_preverified_with(stage.path(), "b3b", identity(), false, false)
+            Model2VecEmbedder::load_preverified_with(stage.path(), "b3b", identity(), false)
                 .unwrap();
         let compiled =
-            Model2VecEmbedder::load_preverified_with(stage.path(), "b3b", identity(), false, true)
+            Model2VecEmbedder::load_preverified_with(stage.path(), "b3b", identity(), true)
                 .unwrap();
         for text in crate::model_manifest::MODEL_CONFORMANCE_TEXTS_V1 {
             assert_f32_bits_eq(
                 &compiled.embed_sync(text).unwrap(),
                 &plain.embed_sync(text).unwrap(),
                 "B3b real embedding bits",
-            );
-        }
-    }
-
-    /// Experiment B3a on the real potion model (staged into a temp dir so the
-    /// user's model cache is never written): mapped and owned embeddings of
-    /// the conformance texts are bit-identical.
-    #[test]
-    #[ignore = "requires a real potion model dir via POTION_FIXTURE_DIR"]
-    fn b3a_real_model_mapped_matches_owned() {
-        let source = resolve_potion_fixture_dir();
-        let stage = tempfile::tempdir().unwrap();
-        stage_real_potion_model_dir(&source, stage.path());
-        let owned = b3a_load(stage.path(), false);
-        let mapped = b3a_load(stage.path(), true);
-        assert!(mapped.embeddings.is_mapped());
-        assert_f32_bits_eq(
-            &mapped.embeddings,
-            &owned.embeddings,
-            "B3a real matrix bits",
-        );
-        let mut texts: Vec<&str> = crate::model_manifest::MODEL_CONFORMANCE_TEXTS_V1.to_vec();
-        texts.extend(B3A_TEXTS);
-        for text in texts {
-            assert_f32_bits_eq(
-                &mapped.embed_sync(text).unwrap(),
-                &owned.embed_sync(text).unwrap(),
-                "B3a real embedding bits",
             );
         }
     }

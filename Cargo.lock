@@ -1820,7 +1820,6 @@ dependencies = [
  "criterion",
  "fastembed",
  "frankensearch-core",
- "memmap2",
  "rayon",
  "safetensors",
  "serde",
