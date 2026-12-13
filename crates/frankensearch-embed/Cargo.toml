@@ -9,7 +9,7 @@ repository.workspace = true
 [features]
 default = ["hash"]
 hash = ["dep:rayon"]
-model2vec = ["dep:safetensors", "dep:tokenizers", "dep:rayon", "dep:memmap2"]
+model2vec = ["dep:safetensors", "dep:tokenizers", "dep:rayon"]
 # Only local, manifest-verified user-defined ONNX models are supported.
 fastembed = ["dep:fastembed"]
 download = ["asupersync/tls", "asupersync/tls-webpki-roots"]
@@ -27,8 +27,6 @@ tracing = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3"
 rayon = { workspace = true, optional = true }
-# Experiment B3a: read-only mapping of the Model2Vec embedding matrix.
-memmap2 = { workspace = true, optional = true }
 
 # Feature-gated embedder dependencies
 safetensors = { workspace = true, optional = true }

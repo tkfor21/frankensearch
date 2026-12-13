@@ -1340,15 +1340,6 @@ fn b3b_compiled_tokenizer_matches_switch_off() {
     );
 }
 
-#[test]
-#[ignore = "requires FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR with a verified Potion cache"]
-fn b3a_mapped_matrix_matches_switch_off() {
-    let fixture = Fixture::semantic_store();
-    // The mapped matrix embeds the appended document and the query; the
-    // vector tier bytes and the ranked hits must equal the switch-off run's.
-    mutations_match_switch_off(&fixture, "b3a", &["FSFS_EXP_B3A"]);
-}
-
 /// Full-flush counts (`syncs`) of the copy and seal stages of one delete of
 /// `alpha.md` on a copy of `base`, with `switches`.
 fn delete_flushes(fixture: &Fixture, base: &Path, tag: &str, switches: &[&str]) -> (u64, u64) {
