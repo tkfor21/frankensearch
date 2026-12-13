@@ -1113,11 +1113,17 @@ impl Fixture {
     }
 }
 
-/// Run a delete and an append on copies of one semantic store, once with
-/// nothing set and once with `switches`; require identical output, generation
-/// bytes (except `RUN_SPECIFIC`) and ranked hits (switch-on and switch-off
-/// readers), then a switch-off delete and search on the switch-on store.
-fn mutations_match_switch_off(fixture: &Fixture, tag: &str, switches: &[&str]) {
+/// Run a delete and an append on copies of one semantic store, once as the
+/// reference and once as the subject, calling that side's `prepare` before
+/// every fsfs process it starts; require identical output, generation bytes
+/// (except `RUN_SPECIFIC`) and ranked hits, then a delete and search on the
+/// subject's store.
+fn mutations_match(
+    fixture: &Fixture,
+    tag: &str,
+    prepare_reference: &dyn Fn(),
+    prepare_subject: &dyn Fn(),
+) {
     let folder = fixture.directory.path().to_path_buf();
     let base = folder.join(format!("{tag}-base"));
     copy_dir(&fixture.store, &base);
@@ -1133,25 +1139,26 @@ fn mutations_match_switch_off(fixture: &Fixture, tag: &str, switches: &[&str]) {
     ];
     for (command, args, input) in cases {
         let mut runs = Vec::new();
-        for (label, on) in [("off", &[][..]), (tag, switches)] {
+        for (label, prepare) in [("reference", prepare_reference), (tag, prepare_subject)] {
             copy_dir(&base, &fixture.store);
-            let mut child = fixture.command(command, args);
-            for switch in on {
-                child.env(switch, "1");
-            }
-            let output = execute_with_input(&mut child, input);
+            prepare();
+            let output = execute_with_input(&mut fixture.command(command, args), input);
             let generation = generation_of(&json_output(&output));
             let files = digests(&generation);
+            prepare();
             let hits = fixture.ranked_hits("sharedtoken", &[]);
-            let on_hits = fixture.ranked_hits("sharedtoken delta", on);
+            prepare();
+            let on_hits = fixture.ranked_hits("sharedtoken delta", &[]);
             assert!(!hits.is_empty(), "{command} {label}");
-            if !on.is_empty() {
+            if label != "reference" {
+                prepare();
                 let again = execute(&mut fixture.command("delete", &["beta.md"]));
                 assert_eq!(
                     json_output(&again)["data"]["deleted"],
                     1,
                     "{command} {label}"
                 );
+                prepare();
                 let after = fixture.ranked_hits("sharedtoken", &[]);
                 assert!(!after.is_empty(), "{command} {label}");
                 assert!(
@@ -1170,23 +1177,20 @@ fn mutations_match_switch_off(fixture: &Fixture, tag: &str, switches: &[&str]) {
             }
             runs.push((output, files, hits, on_hits));
         }
-        let (off_output, off_files, off_hits, off_query) = &runs[0];
-        let (output, files, hits, on_query) = &runs[1];
-        assert_eq!(output, off_output, "{command} {tag}: output");
-        assert_eq!(hits, off_hits, "{command} {tag}: search results");
-        assert_eq!(
-            on_query, off_query,
-            "{command} {tag}: switch-on reader results"
-        );
+        let (ref_output, ref_files, ref_hits, ref_query) = &runs[0];
+        let (output, files, hits, query) = &runs[1];
+        assert_eq!(output, ref_output, "{command} {tag}: output");
+        assert_eq!(hits, ref_hits, "{command} {tag}: search results");
+        assert_eq!(query, ref_query, "{command} {tag}: second query results");
         assert_eq!(
             files.keys().collect::<Vec<_>>(),
-            off_files.keys().collect::<Vec<_>>(),
+            ref_files.keys().collect::<Vec<_>>(),
             "{command} {tag}: file names"
         );
         for (name, digest) in files {
             assert!(
-                off_files[name] == *digest || RUN_SPECIFIC.contains(&name.as_str()),
-                "{command} {tag}: {name} differs from the switch-off generation"
+                ref_files[name] == *digest || RUN_SPECIFIC.contains(&name.as_str()),
+                "{command} {tag}: {name} differs from the reference generation"
             );
         }
     }
@@ -1263,8 +1267,8 @@ fn one_document_appends_rewrite_fewer_segment_bytes_than_the_ordinary_policy() {
 }
 
 /// A copy of the Potion model directory of the verified cache, under
-/// `folder`, so a switch that writes next to the model never touches the
-/// user's cache. Returns the copied model-cache root.
+/// `folder`, so a test that damages or removes the compiled tokenizer cache
+/// never touches the user's cache. Returns the copied model-cache root.
 fn copied_potion_cache(folder: &Path) -> PathBuf {
     let root = folder.join("models");
     let name = "potion-multilingual-128M";
@@ -1275,61 +1279,56 @@ fn copied_potion_cache(folder: &Path) -> PathBuf {
 
 #[test]
 #[ignore = "requires FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR with a verified Potion cache"]
-fn b3b_compiled_tokenizer_matches_switch_off() {
+fn b3b_compiled_tokenizer_matches_the_ordinary_build() {
     let models = tempfile::tempdir().expect("model copy");
     let root = copied_potion_cache(models.path());
     let cache = root
         .join("potion-multilingual-128M")
         .join(".tokenizer.compiled.v1");
+    let drop_cache = || {
+        if cache.exists() {
+            fs::remove_file(&cache).expect("remove the compiled cache");
+        }
+    };
     let fixture = Fixture::store_with(Some(&root), false);
-    assert!(
-        !cache.exists(),
-        "a switch-off index wrote the compiled cache"
-    );
-    mutations_match_switch_off(&fixture, "b3b", &["FSFS_EXP_B3B"]);
-    assert!(cache.is_file(), "B3b wrote no compiled cache");
+    assert!(cache.is_file(), "indexing wrote no compiled cache");
+    // Reference: every process misses the cache and runs the ordinary
+    // tokenizer build. Subject: every process is served from the cache.
+    mutations_match(&fixture, "b3b", &drop_cache, &|| {
+        assert!(cache.is_file(), "the subject has no compiled cache");
+    });
 
     // A damaged cache is refused, the tokenizer rebuilt, the cache rewritten.
     // Each query is new to the store it runs on (stores keep a query cache),
     // and the two stores are copies of the same indexed store.
-    for store in ["b3b-q-off", "b3b-q-on"] {
+    for store in ["b3b-q-reference", "b3b-q-damaged"] {
         copy_dir(
             &fixture.directory.path().join("b3b-base"),
             &fixture.directory.path().join(store),
         );
     }
-    let search_on = |store: &str, query: &str, switches: &[&str]| {
+    let search_on = |store: &str, query: &str| {
         let parked = fixture.directory.path().join(store);
         fs::rename(&parked, &fixture.store).expect("put the store in place");
-        let hits = fixture.ranked_hits(query, switches);
+        let hits = fixture.ranked_hits(query, &[]);
         fs::rename(&fixture.store, &parked).expect("park the store");
         hits
     };
-    let mut bytes = fs::read(&cache).expect("cache");
-    let middle = bytes.len() / 2;
-    bytes[middle] ^= 0x10;
-    fs::write(&cache, &bytes).expect("damage the cache");
     for query in ["sharedtoken gamma", "gamma document"] {
-        let expected = search_on("b3b-q-off", query, &[]);
+        drop_cache();
+        let expected = search_on("b3b-q-reference", query);
         assert!(!expected.is_empty(), "{query}");
-        assert_eq!(
-            search_on("b3b-q-on", query, &["FSFS_EXP_B3B"]),
-            expected,
-            "{query}"
-        );
+        let mut bytes = fs::read(&cache).expect("the reference search wrote the cache");
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x10;
+        fs::write(&cache, &bytes).expect("damage the cache");
+        assert_eq!(search_on("b3b-q-damaged", query), expected, "{query}");
         assert_ne!(
             fs::read(&cache).expect("cache"),
             bytes,
             "the damaged cache was not rewritten"
         );
     }
-    // The real cache was never written.
-    assert!(
-        !Fixture::model_cache()
-            .join("potion-multilingual-128M")
-            .join(".tokenizer.compiled.v1")
-            .exists()
-    );
 }
 
 /// Full-flush counts (`syncs`) of the copy and seal stages of one delete of

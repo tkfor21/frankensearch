@@ -81,7 +81,10 @@ enum Model2VecTokenizer {
 }
 
 impl Model2VecTokenizer {
-    fn from_file(path: &Path) -> tokenizers::Result<Self> {
+    /// The ordinary build, without the compiled cache: what a cache miss in
+    /// [`Self::from_file`] runs. Tests compare the cached path against it.
+    #[cfg(test)]
+    fn build_uncached(path: &Path) -> tokenizers::Result<Self> {
         let content = std::fs::read_to_string(path)?;
         Self::from_content(path, &content)
     }
@@ -97,15 +100,12 @@ impl Model2VecTokenizer {
         }
     }
 
-    /// [`Self::from_file`], or with `compiled` (experiment B3b) through the
-    /// compiled cache next to `path`: used when it was built from these exact
-    /// `tokenizer.json` bytes (SHA-256) and its checksum holds; otherwise the
+    /// The tokenizer at `path`, through the compiled cache next to it: the
+    /// cache is used when it was built from these exact `tokenizer.json` bytes
+    /// (SHA-256) by this builder and its checksum holds; otherwise the
     /// ordinary build runs and, for a compact Unigram, refreshes the cache.
     /// An unwritable directory only costs the refresh.
-    fn from_file_with(path: &Path, compiled: bool) -> tokenizers::Result<Self> {
-        if !compiled {
-            return Self::from_file(path);
-        }
+    fn from_file(path: &Path) -> tokenizers::Result<Self> {
         let bytes = std::fs::read(path)?;
         let source_sha256: [u8; 32] = {
             use sha2::Digest as _;
@@ -374,22 +374,7 @@ impl Model2VecEmbedder {
     fn load_preverified(
         model_dir: &Path,
         name: &str,
-        identity: EmbeddingIdentityBundleV1,
-    ) -> SearchResult<Self> {
-        // Experiment B3b: the one place the switch is read.
-        let compiled_tokenizer =
-            frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::B3b);
-        Self::load_preverified_with(model_dir, name, identity, compiled_tokenizer)
-    }
-
-    /// [`Self::load_preverified`] with the tokenizer path chosen by the
-    /// caller: `compiled_tokenizer` loads the tokenizer through its compiled
-    /// cache (experiment B3b).
-    fn load_preverified_with(
-        model_dir: &Path,
-        name: &str,
         mut identity: EmbeddingIdentityBundleV1,
-        compiled_tokenizer: bool,
     ) -> SearchResult<Self> {
         // Validate required files exist
         for filename in &REQUIRED_FILES {
@@ -416,11 +401,12 @@ impl Model2VecEmbedder {
         // Load tokenizer
         let tokenizer_started = Instant::now();
         let tokenizer_path = model_dir.join("tokenizer.json");
-        let tokenizer = Model2VecTokenizer::from_file_with(&tokenizer_path, compiled_tokenizer)
-            .map_err(|e| SearchError::ModelLoadFailed {
+        let tokenizer = Model2VecTokenizer::from_file(&tokenizer_path).map_err(|e| {
+            SearchError::ModelLoadFailed {
                 path: tokenizer_path,
                 source: format!("failed to load tokenizer: {e}").into(),
-            })?;
+            }
+        })?;
         let tokenizer_build_ms = elapsed_ms(tokenizer_started);
         tracing::debug!(
             model = name,
@@ -2835,6 +2821,15 @@ mod tests {
             let identity = admit_registered_potion(dir)?;
             Model2VecEmbedder::load_preverified(dir, DEFAULT_MODEL_NAME, identity)
         };
+        // Every load writes the compiled tokenizer cache, which a later load
+        // uses instead of the trie sidecar. The sidecar steps below remove it
+        // first, so they reach the sidecar: the layer a cache miss runs.
+        let compiled_cache_path = stage.path().join(COMPILED_TOKENIZER_FILENAME);
+        let drop_compiled_cache = || {
+            if compiled_cache_path.exists() {
+                fs::remove_file(&compiled_cache_path).unwrap();
+            }
+        };
 
         let (rss_start_kb, hwm_start_kb) = read_proc_status_kb();
 
@@ -2847,6 +2842,10 @@ mod tests {
         assert_eq!(compact_unigram::sidecar_builds_for_test(), builds_0 + 1);
         assert_eq!(compact_unigram::sidecar_hits_for_test(), hits_0);
         assert!(sidecar_path.is_file(), "cold load must persist sidecar");
+        assert!(
+            compiled_cache_path.is_file(),
+            "cold load must persist the compiled tokenizer cache"
+        );
         let sidecar_bytes = fs::metadata(&sidecar_path).unwrap().len();
         assert!(
             sidecar_bytes > 1_000_000,
@@ -2854,7 +2853,23 @@ mod tests {
         );
         let (rss_after_cold_kb, hwm_after_cold_kb) = read_proc_status_kb();
 
-        // 2. Warm full load admits `.tokenizer.unigram-trie.v1` and skips trie construction.
+        // 2a. With the compiled cache, a warm full load skips both the trie
+        // build and the sidecar.
+        let cached_embedder = load_production_potion(stage.path()).unwrap();
+        assert_eq!(compact_unigram::sidecar_builds_for_test(), builds_0 + 1);
+        assert_eq!(compact_unigram::sidecar_hits_for_test(), hits_0);
+        for text in crate::model_manifest::MODEL_CONFORMANCE_TEXTS_V1 {
+            assert_f32_bits_eq(
+                &cached_embedder.embed_sync(text).unwrap(),
+                &cold_embedder.embed_sync(text).unwrap(),
+                "compiled-cache embedding bits",
+            );
+        }
+        drop(cached_embedder);
+
+        // 2. Without it, a warm full load admits `.tokenizer.unigram-trie.v1`
+        // and skips trie construction.
+        drop_compiled_cache();
         let warm_t0 = std::time::Instant::now();
         let warm_embedder = load_production_potion(stage.path()).unwrap();
         let warm_load_ms = warm_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2875,11 +2890,11 @@ mod tests {
         let tok_stage_json = tok_stage.path().join("tokenizer.json");
         fs::copy(&tokenizer_path, &tok_stage_json).unwrap();
         let cold_tok_t0 = std::time::Instant::now();
-        let _cold_tok = Model2VecTokenizer::from_file(&tok_stage_json).unwrap();
+        let _cold_tok = Model2VecTokenizer::build_uncached(&tok_stage_json).unwrap();
         let cold_tokenizer_ms = cold_tok_t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(compact_unigram::sidecar_builds_for_test(), builds_0 + 2);
         let warm_tok_t0 = std::time::Instant::now();
-        let _warm_tok = Model2VecTokenizer::from_file(&tok_stage_json).unwrap();
+        let _warm_tok = Model2VecTokenizer::build_uncached(&tok_stage_json).unwrap();
         let warm_tokenizer_ms = warm_tok_t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(compact_unigram::sidecar_builds_for_test(), builds_0 + 2);
         assert_eq!(compact_unigram::sidecar_hits_for_test(), hits_0 + 2);
@@ -3012,6 +3027,7 @@ mod tests {
         fs::write(&sidecar_path, &corrupted_sidecar).unwrap();
         let builds_before_corrupt = compact_unigram::sidecar_builds_for_test();
         let hits_before_corrupt = compact_unigram::sidecar_hits_for_test();
+        drop_compiled_cache();
         let repaired = load_production_potion(stage.path()).unwrap();
         assert_eq!(
             compact_unigram::sidecar_builds_for_test(),
@@ -3029,6 +3045,7 @@ mod tests {
             "repaired embedder must preserve exact vector bits",
         );
         // Subsequent load hits the repaired sidecar.
+        drop_compiled_cache();
         let _after_repair = load_production_potion(stage.path()).unwrap();
         assert_eq!(
             compact_unigram::sidecar_hits_for_test(),
@@ -3179,8 +3196,8 @@ mod tests {
         sha2::Sha256::digest(fs::read(path).unwrap()).into()
     }
 
-    /// Experiment B3b: the compiled cache is written on the first compiled
-    /// load, then served, and gives the same token ids as the ordinary path.
+    /// The compiled cache is written on the first load, then served, and
+    /// gives the same token ids as the ordinary (uncached) build.
     #[test]
     fn b3b_compiled_tokenizer_matches_uncached() {
         let dir = tempfile::tempdir().unwrap();
@@ -3188,15 +3205,12 @@ mod tests {
         fs::write(&path, b3b_unigram_tokenizer_json(-2.0)).unwrap();
         let cache = dir.path().join(COMPILED_TOKENIZER_FILENAME);
 
-        let off = Model2VecTokenizer::from_file_with(&path, false).unwrap();
-        assert!(
-            !cache.exists(),
-            "the switch-off path wrote a compiled cache"
-        );
-        let expected = b3b_ids(&off);
+        let uncached = Model2VecTokenizer::build_uncached(&path).unwrap();
+        assert!(!cache.exists(), "the uncached build wrote a compiled cache");
+        let expected = b3b_ids(&uncached);
 
-        let built = Model2VecTokenizer::from_file_with(&path, true).unwrap();
-        assert!(cache.is_file(), "the compiled path wrote no cache");
+        let built = Model2VecTokenizer::from_file(&path).unwrap();
+        assert!(cache.is_file(), "the first load wrote no cache");
         assert_eq!(b3b_ids(&built), expected);
 
         let cached = load_compiled_tokenizer(&cache, &b3b_sha(&path)).expect("a cache hit");
@@ -3204,16 +3218,16 @@ mod tests {
             b3b_ids(&Model2VecTokenizer::CompactUnigram(cached)),
             expected
         );
-        let served = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let served = Model2VecTokenizer::from_file(&path).unwrap();
         assert_eq!(b3b_ids(&served), expected);
-        // The switch-off path ignores the cache.
+        // The uncached build ignores the cache.
         assert_eq!(
-            b3b_ids(&Model2VecTokenizer::from_file_with(&path, false).unwrap()),
+            b3b_ids(&Model2VecTokenizer::build_uncached(&path).unwrap()),
             expected
         );
     }
 
-    /// Experiment B3b: a cache built from other `tokenizer.json` bytes, or a
+    /// A compiled cache built from other `tokenizer.json` bytes, or a
     /// damaged one, is never served; the tokenizer is rebuilt and the cache
     /// rewritten for the current bytes.
     #[test]
@@ -3222,7 +3236,7 @@ mod tests {
         let path = dir.path().join("tokenizer.json");
         let cache = dir.path().join(COMPILED_TOKENIZER_FILENAME);
         fs::write(&path, b3b_unigram_tokenizer_json(-2.0)).unwrap();
-        Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        Model2VecTokenizer::from_file(&path).unwrap();
         let old_sha = b3b_sha(&path);
         assert!(load_compiled_tokenizer(&cache, &old_sha).is_some());
 
@@ -3234,8 +3248,8 @@ mod tests {
             load_compiled_tokenizer(&cache, &new_sha).is_none(),
             "a cache keyed by other tokenizer bytes must not be served"
         );
-        let expected = b3b_ids(&Model2VecTokenizer::from_file_with(&path, false).unwrap());
-        let rebuilt = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let expected = b3b_ids(&Model2VecTokenizer::build_uncached(&path).unwrap());
+        let rebuilt = Model2VecTokenizer::from_file(&path).unwrap();
         assert_eq!(b3b_ids(&rebuilt), expected);
         assert!(load_compiled_tokenizer(&cache, &new_sha).is_some());
         assert!(load_compiled_tokenizer(&cache, &old_sha).is_none());
@@ -3246,7 +3260,7 @@ mod tests {
         bytes[last] ^= 0x01;
         fs::write(&cache, &bytes).unwrap();
         assert!(load_compiled_tokenizer(&cache, &new_sha).is_none());
-        let repaired = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let repaired = Model2VecTokenizer::from_file(&path).unwrap();
         assert_eq!(b3b_ids(&repaired), expected);
         assert!(load_compiled_tokenizer(&cache, &new_sha).is_some());
 
@@ -3254,14 +3268,14 @@ mod tests {
         fs::write(&cache, b"not a cache").unwrap();
         assert!(load_compiled_tokenizer(&cache, &new_sha).is_none());
         let good = {
-            Model2VecTokenizer::from_file_with(&path, true).unwrap();
+            Model2VecTokenizer::from_file(&path).unwrap();
             fs::read(&cache).unwrap()
         };
         fs::write(&cache, &good[..good.len() / 2]).unwrap();
         assert!(load_compiled_tokenizer(&cache, &new_sha).is_none());
     }
 
-    /// Experiment B3b: a cache another builder wrote from these very
+    /// A compiled cache another builder wrote from these very
     /// `tokenizer.json` bytes is never served (a hit skips the vocabulary
     /// check, so a builder change must invalidate old caches); the next
     /// compiled load rebuilds it under this builder.
@@ -3274,7 +3288,7 @@ mod tests {
         let sha = b3b_sha(&path);
         let content = fs::read_to_string(&path).unwrap();
         let Model2VecTokenizer::CompactUnigram(compact) =
-            Model2VecTokenizer::from_file_with(&path, false).unwrap()
+            Model2VecTokenizer::build_uncached(&path).unwrap()
         else {
             panic!("the fixture is a compact Unigram tokenizer");
         };
@@ -3292,8 +3306,8 @@ mod tests {
             "a cache written by another builder must not be served"
         );
 
-        let expected = b3b_ids(&Model2VecTokenizer::from_file_with(&path, false).unwrap());
-        let rebuilt = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let expected = b3b_ids(&Model2VecTokenizer::build_uncached(&path).unwrap());
+        let rebuilt = Model2VecTokenizer::from_file(&path).unwrap();
         assert_eq!(b3b_ids(&rebuilt), expected);
         assert_ne!(
             fs::read(&cache).unwrap(),
@@ -3303,9 +3317,9 @@ mod tests {
         assert!(load_compiled_tokenizer(&cache, &sha).is_some());
     }
 
-    /// Experiment B3b on the real potion tokenizer, staged into a temp dir
-    /// (the user's model cache is never written): cold and warm compiled
-    /// loads give the ordinary path's ids and embeddings, bit for bit.
+    /// The compiled cache on the real potion tokenizer, staged into a temp dir
+    /// (the user's model cache is never written): cold and warm cached loads
+    /// give the uncached build's ids and embeddings, bit for bit.
     #[test]
     #[ignore = "requires a real potion model dir via POTION_FIXTURE_DIR"]
     fn b3b_real_model_compiled_tokenizer_matches_uncached() {
@@ -3314,16 +3328,16 @@ mod tests {
         stage_real_potion_model_dir(&source, stage.path());
         let path = stage.path().join("tokenizer.json");
         let started = Instant::now();
-        let off = Model2VecTokenizer::from_file_with(&path, false).unwrap();
+        let off = Model2VecTokenizer::build_uncached(&path).unwrap();
         let off_cold_ms = started.elapsed().as_secs_f64() * 1e3;
         let started = Instant::now();
-        let off_again = Model2VecTokenizer::from_file_with(&path, false).unwrap();
+        let off_again = Model2VecTokenizer::build_uncached(&path).unwrap();
         let off_warm_ms = started.elapsed().as_secs_f64() * 1e3;
         let started = Instant::now();
-        let cold = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let cold = Model2VecTokenizer::from_file(&path).unwrap();
         let cold_ms = started.elapsed().as_secs_f64() * 1e3;
         let started = Instant::now();
-        let warm = Model2VecTokenizer::from_file_with(&path, true).unwrap();
+        let warm = Model2VecTokenizer::from_file(&path).unwrap();
         let warm_ms = started.elapsed().as_secs_f64() * 1e3;
         eprintln!(
             "B3b from_file: off cold {off_cold_ms:.1} ms, off warm {off_warm_ms:.1} ms, compiled build {cold_ms:.1} ms, compiled hit {warm_ms:.1} ms"
@@ -3341,13 +3355,14 @@ mod tests {
                 );
             }
         }
+        // Embedders: the first load misses the cache and runs the ordinary
+        // build; the second is served from the cache it wrote.
         let identity = || EmbeddingIdentityBundleV1::explicit_test_model("b3b", 1);
-        let plain =
-            Model2VecEmbedder::load_preverified_with(stage.path(), "b3b", identity(), false)
-                .unwrap();
+        fs::remove_file(stage.path().join(COMPILED_TOKENIZER_FILENAME)).unwrap();
+        let plain = Model2VecEmbedder::load_preverified(stage.path(), "b3b", identity()).unwrap();
+        assert!(stage.path().join(COMPILED_TOKENIZER_FILENAME).is_file());
         let compiled =
-            Model2VecEmbedder::load_preverified_with(stage.path(), "b3b", identity(), true)
-                .unwrap();
+            Model2VecEmbedder::load_preverified(stage.path(), "b3b", identity()).unwrap();
         for text in crate::model_manifest::MODEL_CONFORMANCE_TEXTS_V1 {
             assert_f32_bits_eq(
                 &compiled.embed_sync(text).unwrap(),
