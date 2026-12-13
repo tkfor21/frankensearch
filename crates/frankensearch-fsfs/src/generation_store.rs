@@ -781,7 +781,13 @@ impl GenerationBuild {
         // Switch C2: the next process admitting this generation reads only
         // the files whose stamps were not yet settled when hashed here.
         if frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::C2) {
-            digest_receipt::write(&self.store.root, &self.id, &manifest_sha256, &observed);
+            digest_receipt::write(
+                &self.store.root,
+                &self.id,
+                &manifest_sha256,
+                &observed,
+                &ReceiptHints::new(),
+            );
         }
         Ok(manifest_sha256)
     }
@@ -1800,31 +1806,31 @@ fn hash_file(cx: &Cx, path: &Path) -> SearchResult<(u64, String)> {
 /// so a digest receipt may record it.
 ///
 /// `hint` is a digest receipt entry for this path, already restricted to the
-/// sealed inventory's expected digest (see `digest_receipt`). It is used
-/// without reading only when the open file presents exactly its stamp and
-/// that stamp is settled now; otherwise the file is hashed.
+/// sealed inventory's expected digest and to the receipt trust window (see
+/// `digest_receipt`). It is used without reading only when the open file
+/// presents exactly its stamp and that stamp is settled now; otherwise the
+/// file is hashed.
+///
+/// A receipt hit is NOT put in `digest_memo`: the memo holds only digests of
+/// bytes this process read, because the checks that consult it (retention
+/// verification, `resume_rebuild`, `require_shared_files_unchanged` before a
+/// successor is sealed) rely on its digests being reads. Only admission,
+/// which loads the receipt itself, may skip reading.
 fn hash_file_observed(
     cx: &Cx,
     path: &Path,
-    hint: Option<&(digest_memo::Stamp, String)>,
+    hint: Option<&ReceiptHint>,
 ) -> SearchResult<(u64, String, Option<digest_memo::Stamp>)> {
     let mut file = open_regular(path)?;
     #[cfg(unix)]
     let stamp = digest_memo::Stamp::of(&file.metadata()?);
     #[cfg(unix)]
-    if let Some((vouched, sha256)) = hint
-        && *vouched == stamp
+    if let Some(hint) = hint
+        && hint.stamp == stamp
+        && stamp.settled_before(SystemTime::now())
+        && sha256_from_hex(&hint.sha256).is_some()
     {
-        let now = SystemTime::now();
-        if stamp.settled_before(now)
-            && let Some(raw) = sha256_from_hex(sha256)
-        {
-            // Serve later passes in this process (retention re-verifying this
-            // generation, say) exactly as a real read would have: same key,
-            // same stamp, and `remember` repeats the settling check.
-            digest_memo::remember(stamp, now, raw);
-            return Ok((stamp.bytes(), sha256.clone(), Some(stamp)));
-        }
+        return Ok((stamp.bytes(), hint.sha256.clone(), Some(stamp)));
     }
     #[cfg(not(unix))]
     let _ = hint;
@@ -1974,10 +1980,19 @@ mod digest_memo {
     pub(super) struct Stamp;
 }
 
-/// Digest receipt entries usable by one inventory pass: generation-relative
-/// path to the stamp a previous process hashed it under and the digest the
-/// sealed inventory expects for it.
-type ReceiptHints = std::collections::HashMap<String, (digest_memo::Stamp, String)>;
+/// One usable digest receipt entry: the stamp a previous process hashed the
+/// file under, the digest the sealed inventory expects for it, and when
+/// (Unix seconds) its bytes were last actually read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReceiptHint {
+    stamp: digest_memo::Stamp,
+    sha256: String,
+    verified_unix_s: u64,
+}
+
+/// Digest receipt entries usable by one inventory pass, by
+/// generation-relative path.
+type ReceiptHints = std::collections::HashMap<String, ReceiptHint>;
 
 /// Experiment switch C2: the `digest_memo` persisted across processes, one
 /// receipt per generation at `<store root>/digest-receipts/<id>.v1`, outside
@@ -2000,8 +2015,12 @@ type ReceiptHints = std::collections::HashMap<String, (digest_memo::Stamp, Strin
 /// Same trust limit as the model folder's `.verified` file: a same-user
 /// process can alter a file and its receipt together, and media decay under
 /// an unchanged stamp is not noticed until the file is read again (repair
-/// always reads). Any defect makes the receipt (or entry) be ignored, never an
-/// error; writing is best effort and never fails the command.
+/// always reads). That window is bounded: (5) an entry is used only within
+/// `MAX_TRUST` of the last time its bytes were actually read, and an entry
+/// copied into a rewritten receipt keeps that time, so every file is re-read
+/// at least once per `MAX_TRUST` of admissions. Any defect makes the receipt
+/// (or entry) be ignored, never an error; writing is best effort and never
+/// fails the command.
 #[cfg(unix)]
 mod digest_receipt {
     use std::collections::{HashMap, HashSet};
@@ -2019,12 +2038,15 @@ mod digest_receipt {
     use serde::{Deserialize, Serialize};
 
     use super::digest_memo::Stamp;
-    use super::{Artifact, MAX_ARTIFACTS, Observed, ReceiptHints};
+    use super::{Artifact, MAX_ARTIFACTS, Observed, ReceiptHint, ReceiptHints};
 
     pub(super) const FOLDER: &str = "digest-receipts";
     const MAGIC: &str = "FSFS-DIGEST-RECEIPT";
-    const SCHEMA_VERSION: u16 = 1;
+    /// 2 added `verified`; a version 1 receipt is ignored and rewritten.
+    const SCHEMA_VERSION: u16 = 2;
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    /// How long after a real read an entry may stand in for reading again.
+    pub(super) const MAX_TRUST: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -2046,6 +2068,22 @@ mod digest_receipt {
         modified: (i64, i64),
         changed: (i64, i64),
         sha256: String,
+        /// Unix seconds of the last real read of these bytes.
+        verified: u64,
+    }
+
+    fn unix_seconds(at: SystemTime) -> u64 {
+        at.duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs())
+    }
+
+    /// Whether an entry last read at `verified` may still stand in for a
+    /// read at `now`. A time ahead of `now` (a clock stepped back) is not
+    /// trusted.
+    fn within_trust(verified: u64, now: SystemTime) -> bool {
+        unix_seconds(now)
+            .checked_sub(verified)
+            .is_some_and(|age| age <= MAX_TRUST.as_secs())
     }
 
     pub(super) fn location(root: &Path, generation: &str) -> PathBuf {
@@ -2110,8 +2148,19 @@ mod digest_receipt {
             let agrees = expected
                 .get(entry.path.as_str())
                 .is_some_and(|(bytes, sha256)| *bytes == entry.bytes && *sha256 == entry.sha256);
-            if agrees && plain_relative(&entry.path) && stamp.settled_before(now) {
-                hints.insert(entry.path, (stamp, entry.sha256));
+            if agrees
+                && plain_relative(&entry.path)
+                && stamp.settled_before(now)
+                && within_trust(entry.verified, now)
+            {
+                hints.insert(
+                    entry.path,
+                    ReceiptHint {
+                        stamp,
+                        sha256: entry.sha256,
+                        verified_unix_s: entry.verified,
+                    },
+                );
             }
         }
         Some(hints)
@@ -2131,9 +2180,26 @@ mod digest_receipt {
     }
 
     /// Record the recordable stamps of an inventory that matched the sealed
-    /// inventory of `generation`. Failure is logged at debug level only.
-    pub(super) fn write(root: &Path, generation: &str, manifest_sha256: &str, files: &[Observed]) {
-        if let Err(error) = write_checked(root, generation, manifest_sha256, files) {
+    /// inventory of `generation`. `served` are the hints the pass used: a
+    /// file observed under its hint's stamp may have been served without a
+    /// read, so it keeps the hint's read time; every other file was read by
+    /// this pass and is recorded as read now. Failure is logged at debug
+    /// level only.
+    pub(super) fn write(
+        root: &Path,
+        generation: &str,
+        manifest_sha256: &str,
+        files: &[Observed],
+        served: &ReceiptHints,
+    ) {
+        if let Err(error) = write_checked(
+            root,
+            generation,
+            manifest_sha256,
+            files,
+            served,
+            SystemTime::now(),
+        ) {
             tracing::debug!(%error, generation, "digest receipt not written");
         }
     }
@@ -2143,6 +2209,8 @@ mod digest_receipt {
         generation: &str,
         manifest_sha256: &str,
         files: &[Observed],
+        served: &ReceiptHints,
+        now: SystemTime,
     ) -> io::Result<()> {
         let entries = files
             .iter()
@@ -2155,6 +2223,10 @@ mod digest_receipt {
                     modified: stamp.modified,
                     changed: stamp.changed,
                     sha256: artifact.sha256.clone(),
+                    verified: served
+                        .get(&artifact.path)
+                        .filter(|hint| hint.stamp == stamp)
+                        .map_or_else(|| unix_seconds(now), |hint| hint.verified_unix_s),
                 })
             })
             .collect();
@@ -2723,7 +2795,7 @@ mod digest_receipt {
         ReceiptHints::new()
     }
 
-    pub(super) fn write(_: &Path, _: &str, _: &str, _: &[Observed]) {}
+    pub(super) fn write(_: &Path, _: &str, _: &str, _: &[Observed], _: &ReceiptHints) {}
 
     pub(super) fn sweep(_: &Path, _: bool) {}
 }
@@ -2764,7 +2836,7 @@ impl CompleteGenerationStore {
             .filter(|(artifact, stamp)| {
                 hints
                     .get(&artifact.path)
-                    .is_some_and(|(vouched, _)| Some(*vouched) == *stamp)
+                    .is_some_and(|hint| Some(hint.stamp) == *stamp)
             })
             .count();
         let matches = same_artifacts(&observed, expected);
@@ -2773,7 +2845,7 @@ impl CompleteGenerationStore {
         // beside the generations). A receipt is a cache, not publication,
         // repair, rollback or collection; an unwritable root only skips it.
         if matches && served < observed.len() {
-            digest_receipt::write(&self.root, id, manifest_sha256, &observed);
+            digest_receipt::write(&self.root, id, manifest_sha256, &observed, &hints);
         }
         Ok((matches, served))
     }
@@ -4240,6 +4312,19 @@ mod tests {
         });
     }
 
+    /// A receipt hint for `stamp` and `sha256`, last read now.
+    #[cfg(unix)]
+    fn c2_hint(stamp: digest_memo::Stamp, sha256: &str) -> ReceiptHint {
+        ReceiptHint {
+            stamp,
+            sha256: sha256.to_owned(),
+            verified_unix_s: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn c2_hint_is_used_without_reading_only_under_its_exact_settled_stamp() {
@@ -4252,24 +4337,24 @@ mod tests {
             // A digest the bytes do not have: returning it proves no read.
             let vouched = "f".repeat(64);
             assert_eq!(
-                hash_file_observed(&cx, &path, Some(&(stamp, vouched.clone()))).unwrap(),
+                hash_file_observed(&cx, &path, Some(&c2_hint(stamp, &vouched))).unwrap(),
                 (3, vouched.clone(), Some(stamp))
             );
-            // The hit serves this process's memo exactly as a read would, so a
-            // later plain pass (retention re-verifying the generation) is
-            // served too: `hash_file` returns the hint's digest unread.
-            assert_eq!(hash_file(&cx, &path).unwrap(), (3, vouched.clone()));
-            // Rewritten (new ctime): neither the old hint nor the memo entry
-            // it made applies, so the bytes are read.
+            // The hit is not put in this process's memo: a later plain pass
+            // (retention verification, the shared-file check before a
+            // successor seal) reads the real bytes.
+            assert_eq!(hash_file(&cx, &path).unwrap(), (3, digest(b"abc")));
+            // Rewritten (new ctime): the old hint no longer applies, so the
+            // bytes are read.
             fs::write(&path, b"abc").unwrap();
             std::thread::sleep(SETTLE);
             let (bytes, sha256, _) =
-                hash_file_observed(&cx, &path, Some(&(stamp, vouched.clone()))).unwrap();
+                hash_file_observed(&cx, &path, Some(&c2_hint(stamp, &vouched))).unwrap();
             assert_eq!((bytes, sha256), (3, digest(b"abc")));
             let mut other = digest_memo::Stamp::of(&fs::metadata(&path).unwrap());
             other.changed.1 = other.changed.1.wrapping_add(1);
             let (bytes, sha256, _) =
-                hash_file_observed(&cx, &path, Some(&(other, vouched.clone()))).unwrap();
+                hash_file_observed(&cx, &path, Some(&c2_hint(other, &vouched))).unwrap();
             assert_eq!((bytes, sha256), (3, digest(b"abc")));
 
             // A file changed within the settling margin is hashed, and its
@@ -4287,7 +4372,8 @@ mod tests {
             let written = std::time::Instant::now();
             fs::write(&fresh, b"xyz").unwrap();
             let stamp = digest_memo::Stamp::of(&fs::metadata(&fresh).unwrap());
-            let observed = hash_file_observed(&cx, &fresh, Some(&(stamp, vouched))).unwrap();
+            let observed =
+                hash_file_observed(&cx, &fresh, Some(&c2_hint(stamp, &vouched))).unwrap();
             if written.elapsed() < std::time::Duration::from_millis(50) {
                 assert_eq!(observed, (3, digest(b"xyz"), None));
             }
@@ -4355,7 +4441,16 @@ mod tests {
                     edited(&|v| v["manifest_sha256"] = "0".repeat(64).into()),
                 ),
                 ("wrong magic", edited(&|v| v["magic"] = "FSFS-OTHER".into())),
-                ("newer version", edited(&|v| v["schema_version"] = 2.into())),
+                ("newer version", edited(&|v| v["schema_version"] = 3.into())),
+                (
+                    "version 1, without read times",
+                    edited(&|v| {
+                        v["schema_version"] = 1.into();
+                        for entry in v["entries"].as_array_mut().unwrap() {
+                            entry.as_object_mut().unwrap().remove("verified");
+                        }
+                    }),
+                ),
                 ("unknown field", edited(&|v| v["extra"] = 1.into())),
             ];
             for (case, bytes) in whole {
@@ -4432,6 +4527,7 @@ mod tests {
                 generation.id(),
                 generation.manifest_sha256(),
                 &observed,
+                &ReceiptHints::new(),
             );
             // "Now" as the last file's change time, so a slow host cannot let
             // the margin pass before the first load.
@@ -4466,6 +4562,189 @@ mod tests {
             for path in ["a", "a/b", "lexical/quill-v1/MANIFEST"] {
                 assert!(digest_receipt::plain_relative_for_test(path), "{path}");
             }
+        });
+    }
+
+    /// Write `generation`'s receipt from `stamps_of`'s files as they are
+    /// now, vouching for `generation`'s sealed digests, last read now.
+    #[cfg(unix)]
+    fn c2_vouch(root: &Path, generation: &PublishedGeneration, stamps_of: &Path) {
+        let observed: Vec<Observed> = sealed_files(generation)
+            .into_iter()
+            .map(|artifact| {
+                let stamp =
+                    digest_memo::Stamp::of(&fs::metadata(stamps_of.join(&artifact.path)).unwrap());
+                (artifact, Some(stamp))
+            })
+            .collect();
+        digest_receipt::write(
+            root,
+            generation.id(),
+            generation.manifest_sha256(),
+            &observed,
+            &ReceiptHints::new(),
+        );
+    }
+
+    #[cfg(unix)]
+    fn c2_load_at(root: &Path, generation: &PublishedGeneration, at: SystemTime) -> ReceiptHints {
+        digest_receipt::load_at(
+            root,
+            generation.id(),
+            generation.manifest_sha256(),
+            &sealed_files(generation),
+            at,
+        )
+    }
+
+    /// The reviewers' blocker, bounded: bytes that change without a write
+    /// leave the stamp alone (decay, a block-level restore). Admission may
+    /// trust a receipt for them inside the trust window (the accepted
+    /// trade-off), but nothing else in the process does, and the receipt
+    /// stops vouching once the window has passed.
+    #[cfg(unix)]
+    #[test]
+    fn c2_stamp_preserving_damage_is_caught_by_the_next_read_and_after_the_window() {
+        run_test_with_cx(|cx| async move {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let store = CompleteGenerationStore::create(&cx, &root).unwrap();
+            let generation = publish(&store, &cx, "v1");
+            let files = sealed_files(&generation).len();
+            // Damage first, then a receipt vouching for the damaged file's
+            // stamp: exactly what decay after a receipt was written leaves.
+            fs::write(generation.path().join("content.txt"), "v9").unwrap();
+            std::thread::sleep(SETTLE);
+            c2_vouch(&root, &generation, generation.path());
+
+            assert_eq!(
+                admit_c2(&store, &cx, &generation, true),
+                (true, files),
+                "inside the window admission trusts the receipt (documented trade-off)"
+            );
+            // The served digest did not enter this process's memo: the
+            // next plain inventory (retention verification, the shared-file
+            // check before a successor seal) reads the bytes and sees it.
+            assert_ne!(
+                inventory(&cx, generation.path(), true).unwrap(),
+                sealed_files(&generation)
+            );
+            assert_eq!(admit_c2(&store, &cx, &generation, false), (false, 0));
+            assert!(
+                store
+                    .open_retained(&cx, generation.id(), generation.manifest_sha256())
+                    .is_err()
+            );
+            // Past the window the receipt vouches for nothing.
+            let later =
+                SystemTime::now() + digest_receipt::MAX_TRUST + std::time::Duration::from_secs(60);
+            assert!(c2_load_at(&root, &generation, later).is_empty());
+        });
+    }
+
+    /// Switch C2's seven-day window: an entry stands in for reading only
+    /// within `MAX_TRUST` of its last real read, and a rewritten receipt
+    /// keeps the read time of every entry it did not re-read, so rewriting
+    /// never extends trust.
+    #[cfg(unix)]
+    #[test]
+    fn c2_receipt_trust_expires_and_rewrites_keep_each_read_time() {
+        run_test_with_cx(|cx| async move {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let (store, generation, files) = receipted_store(&cx, &root);
+            let now = SystemTime::now();
+            let minute = std::time::Duration::from_secs(60);
+            assert_eq!(
+                c2_load_at(&root, &generation, now + digest_receipt::MAX_TRUST - minute).len(),
+                files
+            );
+            assert!(
+                c2_load_at(&root, &generation, now + digest_receipt::MAX_TRUST + minute).is_empty()
+            );
+            // A read time ahead of the clock (a clock stepped back) is not trusted.
+            assert!(c2_load_at(&root, &generation, now - 2 * minute).is_empty());
+
+            // Every entry last read six days ago.
+            let receipt = digest_receipt::location(&root, generation.id());
+            let six_days_ago = now.duration_since(UNIX_EPOCH).unwrap().as_secs() - 6 * 24 * 60 * 60;
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+            for entry in value["entries"].as_array_mut().unwrap() {
+                entry["verified"] = six_days_ago.into();
+            }
+            fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files));
+
+            // Re-read one file (new ctime); the rewrite keeps the others' time.
+            fs::write(generation.path().join("content.txt"), "v1").unwrap();
+            std::thread::sleep(SETTLE);
+            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files - 1));
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+            let entries = value["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), files);
+            for entry in entries {
+                let verified = entry["verified"].as_u64().unwrap();
+                if entry["path"] == "content.txt" {
+                    assert!(
+                        verified > six_days_ago,
+                        "the re-read file is recorded as read now"
+                    );
+                } else {
+                    assert_eq!(verified, six_days_ago, "{}", entry["path"]);
+                }
+            }
+            // Two days on, only the re-read file is still vouched for.
+            let hints = c2_load_at(&root, &generation, now + 2 * 24 * 60 * minute);
+            assert_eq!(hints.keys().collect::<Vec<_>>(), vec!["content.txt"]);
+        });
+    }
+
+    /// A receipt carrying another generation's entries under this
+    /// generation's id and inventory digest, every digest and length agreeing
+    /// (the two bundles hold the same bytes): it passes the whole-receipt and
+    /// per-entry inventory checks, and only the per-entry stamp check, run
+    /// against the opened file, stops it from serving anything.
+    #[cfg(unix)]
+    #[test]
+    fn c2_cross_generation_entries_with_matching_digests_are_stopped_by_their_stamps() {
+        run_test_with_cx(|cx| async move {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().join("store");
+            let store = CompleteGenerationStore::create(&cx, &root).unwrap();
+            let first = publish(&store, &cx, "same");
+            let second = publish(&store, &cx, "same");
+            let files = sealed_files(&second).len();
+            assert_eq!(
+                sealed_files(&first)
+                    .iter()
+                    .map(|artifact| (&artifact.path, &artifact.sha256))
+                    .collect::<Vec<_>>(),
+                sealed_files(&second)
+                    .iter()
+                    .map(|artifact| (&artifact.path, &artifact.sha256))
+                    .collect::<Vec<_>>(),
+                "the fixture needs bundles with identical bytes"
+            );
+            std::thread::sleep(SETTLE);
+            c2_vouch(&root, &second, first.path());
+            assert_eq!(
+                c2_load_at(&root, &second, SystemTime::now()).len(),
+                files,
+                "every entry passes the receipt-level and inventory checks"
+            );
+            assert_eq!(admit_c2(&store, &cx, &second, true), (true, 0));
+            // The admission re-read every file and rewrote the receipt with
+            // the second generation's own stamps.
+            assert_eq!(admit_c2(&store, &cx, &second, true), (true, files));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c2_plain_relative_rejects_every_unsafe_spelling() {
+        run_test_with_cx(|_cx| async move {
             for path in ["", "/a", "a/../b", "..", "./a", "a//b", "a/", "a\\b"] {
                 assert!(!digest_receipt::plain_relative_for_test(path), "{path}");
             }
