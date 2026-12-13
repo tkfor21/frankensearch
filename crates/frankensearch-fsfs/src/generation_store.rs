@@ -778,17 +778,15 @@ impl GenerationBuild {
             }
             observed
         };
-        // Switch C2: the next process admitting this generation reads only
-        // the files whose stamps were not yet settled when hashed here.
-        if frankensearch_core::exp::enabled(frankensearch_core::exp::Switch::C2) {
-            digest_receipt::write(
-                &self.store.root,
-                &self.id,
-                &manifest_sha256,
-                &observed,
-                &ReceiptHints::new(),
-            );
-        }
+        // The next process admitting this generation reads only the files
+        // whose stamps were not yet settled when hashed here.
+        digest_receipt::write(
+            &self.store.root,
+            &self.id,
+            &manifest_sha256,
+            &observed,
+            &ReceiptHints::new(),
+        );
         Ok(manifest_sha256)
     }
 
@@ -1799,8 +1797,8 @@ fn hash_file_observed(
 /// set, and a digest is remembered only for a file whose ctime predates the
 /// hash by more than the timestamp granularity, so a write in the same clock
 /// tick as the previous one cannot go unseen. A new process starts empty and
-/// reads every byte, unless experiment switch C2 lets admission use a digest
-/// receipt (see `digest_receipt`). What a memo gives up is noticing media corruption between
+/// reads every byte its admission's digest receipt does not vouch for (see
+/// `digest_receipt`). What a memo gives up is noticing media corruption between
 /// two passes in one process, which a re-read served from the page cache
 /// rarely could; the seed copy still checks every byte it reads against the
 /// sealed inventory, and sealing a successor checks every file it shares
@@ -1910,7 +1908,7 @@ struct ReceiptHint {
 /// generation-relative path.
 type ReceiptHints = std::collections::HashMap<String, ReceiptHint>;
 
-/// Experiment switch C2: the `digest_memo` persisted across processes, one
+/// Digest receipts: the `digest_memo` persisted across processes, one
 /// receipt per generation at `<store root>/digest-receipts/<id>.v1`, outside
 /// `generations/` so no bundle inventory ever sees it.
 ///
@@ -2244,15 +2242,11 @@ mod digest_receipt {
             .collect()
     }
 
-    /// Switch C2: unlink the receipts of generations that no longer exist
-    /// and abandoned temporary files. Runs only after a successful retention
-    /// collection in a mutating command. Best effort: any failure is one debug line,
-    /// and a concurrent sweep or receipt writer is harmless (see
-    /// `sweep_checked`). With `enabled` false it does nothing at all.
-    pub(super) fn sweep(root: &Path, enabled: bool) {
-        if !enabled {
-            return;
-        }
+    /// Unlink the receipts of generations that no longer exist and abandoned
+    /// temporary files. Runs only after a successful retention collection in
+    /// a mutating command. Best effort: any failure is one debug line, and a
+    /// concurrent sweep or receipt writer is harmless (see `sweep_checked`).
+    pub(super) fn sweep(root: &Path) {
         if let Err(error) = sweep_checked(root, SystemTime::now()) {
             tracing::debug!(%error, "digest receipt cleanup incomplete");
         }
@@ -2678,15 +2672,13 @@ mod digest_receipt {
 
         #[cfg(unix)]
         #[test]
-        fn sweep_disabled_touches_nothing_and_vanished_entries_are_not_errors() {
+        fn sweep_vanished_entries_are_not_errors() {
             let fixture = tempfile::tempdir().unwrap();
             let root = fixture.path();
             let folder = root.join(FOLDER);
             fs::create_dir_all(root.join(super::super::GENERATIONS)).unwrap();
             fs::create_dir(&folder).unwrap();
             fs::write(folder.join(format!("{GONE}.v1")), b"gone").unwrap();
-            sweep(root, false);
-            assert!(folder.join(format!("{GONE}.v1")).is_file(), "switch off");
 
             // A name chosen but removed by someone else before the unlink.
             let directory =
@@ -2713,26 +2705,26 @@ mod digest_receipt {
 
     pub(super) fn write(_: &Path, _: &str, _: &str, _: &[Observed], _: &ReceiptHints) {}
 
-    pub(super) fn sweep(_: &Path, _: bool) {}
+    pub(super) fn sweep(_: &Path) {}
 }
 
 impl CompleteGenerationStore {
-    /// Switch C2 (`receipts`): after a retention collection, unlink the
-    /// digest receipts of generations that no longer exist and abandoned
-    /// receipt temporary files. Best effort, never an error; with
-    /// `receipts` false nothing is touched.
-    pub(crate) fn remove_unusable_digest_receipts(&self, receipts: bool) {
-        digest_receipt::sweep(&self.root, receipts);
+    /// After a retention collection, unlink the digest receipts of
+    /// generations that no longer exist and abandoned receipt temporary
+    /// files. Best effort, never an error.
+    pub(crate) fn remove_unusable_digest_receipts(&self) {
+        digest_receipt::sweep(&self.root);
     }
 }
 
 impl CompleteGenerationStore {
     /// Admission's whole-bundle check of the sealed generation `id` at `path`
-    /// against its sealed inventory `expected`. With `receipts` (switch C2) a
-    /// digest receipt may stand in for reading files whose stamps it vouches
-    /// for (see `digest_receipt` for the invariant), and a successful check
-    /// that had to read anything records a fresh receipt. Returns whether
-    /// every file matches, and how many files the receipt served.
+    /// against its sealed inventory `expected`. A digest receipt may stand in
+    /// for reading files whose stamps it vouches for (see `digest_receipt` for
+    /// the invariant, including the 7-day reread); every other file is read
+    /// in full. A successful check that had to read anything records a fresh
+    /// receipt. Returns whether every file matches, and how many files the
+    /// receipt served.
     fn admit_inventory(
         &self,
         cx: &Cx,
@@ -2740,11 +2732,7 @@ impl CompleteGenerationStore {
         manifest_sha256: &str,
         path: &Path,
         expected: &[Artifact],
-        receipts: bool,
     ) -> SearchResult<(bool, usize)> {
-        if !receipts {
-            return Ok((inventory(cx, path, true)? == expected, 0));
-        }
         let hints = digest_receipt::load(&self.root, id, manifest_sha256, expected);
         let observed = observed_inventory(cx, path, true, &hints)?;
         let served = observed
@@ -4307,7 +4295,6 @@ mod tests {
         store: &CompleteGenerationStore,
         cx: &Cx,
         generation: &PublishedGeneration,
-        receipts: bool,
     ) -> (bool, usize) {
         store
             .admit_inventory(
@@ -4316,13 +4303,12 @@ mod tests {
                 generation.manifest_sha256(),
                 generation.path(),
                 &sealed_files(generation),
-                receipts,
             )
             .unwrap()
     }
 
     /// A store with one published generation whose files are settled, and
-    /// whose receipt a switch-on admission has written.
+    /// whose receipt vouches for every one of them.
     #[cfg(unix)]
     fn receipted_store(
         cx: &Cx,
@@ -4332,34 +4318,38 @@ mod tests {
         let generation = publish(&store, cx, "v1");
         let files = sealed_files(&generation).len();
         std::thread::sleep(SETTLE);
-        assert_eq!(admit_c2(&store, cx, &generation, true), (true, 0));
+        // The seal's receipt vouches only for files already settled when
+        // it hashed them; this admission reads the rest and records them.
+        let (matches, served) = admit_c2(&store, cx, &generation);
+        assert!(matches);
+        assert!(served < files, "the seal's stamps were not all settled");
         assert!(digest_receipt::location(root, generation.id()).is_file());
+        assert_eq!(admit_c2(&store, cx, &generation), (true, files));
         (store, generation, files)
     }
 
     #[cfg(unix)]
     #[test]
-    fn c2_matching_receipt_serves_every_file_and_switch_off_ignores_it() {
+    fn c2_matching_receipt_serves_every_file() {
         run_test_with_cx(|cx| async move {
             let fixture = tempfile::tempdir().unwrap();
             let root = fixture.path().join("store");
             let store = CompleteGenerationStore::create(&cx, &root).unwrap();
             let generation = publish(&store, &cx, "v1");
             let files = sealed_files(&generation).len();
-            std::thread::sleep(SETTLE);
-            // Switch off: nothing read from or written to the receipts folder.
-            assert_eq!(admit_c2(&store, &cx, &generation, false), (true, 0));
-            assert!(!root.join(digest_receipt::FOLDER).exists());
-            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, 0));
             let receipt = digest_receipt::location(&root, generation.id());
+            assert!(receipt.is_file(), "the seal writes a receipt");
+            std::thread::sleep(SETTLE);
+            // The seal's stamps were not settled, so this admission reads
+            // every file and records a receipt that vouches for all of them.
+            assert_eq!(admit_c2(&store, &cx, &generation), (true, 0));
             let written = fs::read(&receipt).unwrap();
-            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files));
+            assert_eq!(admit_c2(&store, &cx, &generation), (true, files));
             assert_eq!(
                 fs::read(&receipt).unwrap(),
                 written,
                 "a fully served admission does not rewrite its receipt"
             );
-            assert_eq!(admit_c2(&store, &cx, &generation, false), (true, 0));
         });
     }
 
@@ -4373,12 +4363,27 @@ mod tests {
             let store = CompleteGenerationStore::create(&cx, &root).unwrap();
             let generation = publish(&store, &cx, "v1");
             std::thread::sleep(SETTLE);
+            // The seal recorded a receipt while the root was writable.
+            let receipt = digest_receipt::location(&root, generation.id());
+            let sealed_receipt = fs::read(&receipt).ok();
             let writable = fs::metadata(&root).unwrap().permissions();
+            let folder = root.join(digest_receipt::FOLDER);
+            let folder_writable = fs::metadata(&folder).ok().map(|m| m.permissions());
             fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
-            let admitted = admit_c2(&store, &cx, &generation, true);
+            if folder_writable.is_some() {
+                fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            let admitted = admit_c2(&store, &cx, &generation);
+            if let Some(permissions) = folder_writable {
+                fs::set_permissions(&folder, permissions).unwrap();
+            }
             fs::set_permissions(&root, writable).unwrap();
-            assert_eq!(admitted, (true, 0));
-            assert!(!root.join(digest_receipt::FOLDER).exists());
+            assert!(admitted.0, "an unwritable root must still admit");
+            assert_eq!(
+                fs::read(&receipt).ok(),
+                sealed_receipt,
+                "the admission could not record a receipt"
+            );
         });
     }
 
@@ -4452,7 +4457,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn c2_changed_stamps_are_rehashed_and_tampering_fails_admission_as_without_receipt() {
+    fn c2_changed_stamps_are_rehashed_and_tampering_fails_admission() {
         run_test_with_cx(|cx| async move {
             let fixture = tempfile::tempdir().unwrap();
             let root = fixture.path().join("store");
@@ -4461,8 +4466,8 @@ mod tests {
             let target = generation.path().join("content.txt");
             fs::write(&target, "v1").unwrap();
             std::thread::sleep(SETTLE);
-            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files - 1));
-            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files));
+            assert_eq!(admit_c2(&store, &cx, &generation), (true, files - 1));
+            assert_eq!(admit_c2(&store, &cx, &generation), (true, files));
 
             // Same length, new bytes, and the old mtime restored: ctime still
             // moves, so the receipt never vouches for the tampered file.
@@ -4473,8 +4478,7 @@ mod tests {
             drop(file);
             std::thread::sleep(SETTLE);
             assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), modified);
-            assert_eq!(admit_c2(&store, &cx, &generation, true), (false, files - 1));
-            assert_eq!(admit_c2(&store, &cx, &generation, false), (false, 0));
+            assert_eq!(admit_c2(&store, &cx, &generation), (false, files - 1));
             assert!(
                 store
                     .open_retained(&cx, generation.id(), generation.manifest_sha256())
@@ -4525,11 +4529,7 @@ mod tests {
             ];
             for (case, bytes) in whole {
                 fs::write(&receipt, &bytes).unwrap();
-                assert_eq!(
-                    admit_c2(&store, &cx, &generation, true),
-                    (true, 0),
-                    "{case}"
-                );
+                assert_eq!(admit_c2(&store, &cx, &generation), (true, 0), "{case}");
             }
             let entry_cases: Vec<(&str, Vec<u8>)> = vec![
                 (
@@ -4552,7 +4552,7 @@ mod tests {
             for (case, bytes) in entry_cases {
                 fs::write(&receipt, &bytes).unwrap();
                 assert_eq!(
-                    admit_c2(&store, &cx, &generation, true),
+                    admit_c2(&store, &cx, &generation),
                     (true, files - 1),
                     "{case}"
                 );
@@ -4562,8 +4562,8 @@ mod tests {
             let second = publish(&store, &cx, "v2");
             std::thread::sleep(SETTLE);
             fs::write(digest_receipt::location(&root, second.id()), &good).unwrap();
-            assert_eq!(admit_c2(&store, &cx, &second, true), (true, 0));
-            assert_eq!(admit_c2(&store, &cx, &second, true), (true, files));
+            assert_eq!(admit_c2(&store, &cx, &second), (true, 0));
+            assert_eq!(admit_c2(&store, &cx, &second), (true, files));
         });
     }
 
@@ -4688,7 +4688,7 @@ mod tests {
             c2_vouch(&root, &generation, generation.path());
 
             assert_eq!(
-                admit_c2(&store, &cx, &generation, true),
+                admit_c2(&store, &cx, &generation),
                 (true, files),
                 "inside the window admission trusts the receipt (documented trade-off)"
             );
@@ -4699,11 +4699,12 @@ mod tests {
                 inventory(&cx, generation.path(), true).unwrap(),
                 sealed_files(&generation)
             );
-            assert_eq!(admit_c2(&store, &cx, &generation, false), (false, 0));
+            // Opening the generation admits it through the same receipt, so
+            // inside the window it is trusted too (the accepted trade-off).
             assert!(
                 store
                     .open_retained(&cx, generation.id(), generation.manifest_sha256())
-                    .is_err()
+                    .is_ok()
             );
             // Past the window the receipt vouches for nothing.
             let later =
@@ -4712,7 +4713,7 @@ mod tests {
         });
     }
 
-    /// Switch C2's seven-day window: an entry stands in for reading only
+    /// The seven-day window: an entry stands in for reading only
     /// within `MAX_TRUST` of its last real read, and a rewritten receipt
     /// keeps the read time of every entry it did not re-read, so rewriting
     /// never extends trust.
@@ -4744,12 +4745,12 @@ mod tests {
                 entry["verified"] = six_days_ago.into();
             }
             fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
-            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files));
+            assert_eq!(admit_c2(&store, &cx, &generation), (true, files));
 
             // Re-read one file (new ctime); the rewrite keeps the others' time.
             fs::write(generation.path().join("content.txt"), "v1").unwrap();
             std::thread::sleep(SETTLE);
-            assert_eq!(admit_c2(&store, &cx, &generation, true), (true, files - 1));
+            assert_eq!(admit_c2(&store, &cx, &generation), (true, files - 1));
             let value: serde_json::Value =
                 serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
             let entries = value["entries"].as_array().unwrap();
@@ -4804,10 +4805,10 @@ mod tests {
                 files,
                 "every entry passes the receipt-level and inventory checks"
             );
-            assert_eq!(admit_c2(&store, &cx, &second, true), (true, 0));
+            assert_eq!(admit_c2(&store, &cx, &second), (true, 0));
             // The admission re-read every file and rewrote the receipt with
             // the second generation's own stamps.
-            assert_eq!(admit_c2(&store, &cx, &second, true), (true, files));
+            assert_eq!(admit_c2(&store, &cx, &second), (true, files));
         });
     }
 
