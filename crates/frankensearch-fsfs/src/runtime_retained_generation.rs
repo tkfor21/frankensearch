@@ -1321,9 +1321,7 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        let rewritten = retained_reuse::rewritten_by_mutation(frankensearch_core::exp::enabled(
-            frankensearch_core::exp::Switch::C1b,
-        ));
+        let rewritten = retained_reuse::rewritten_by_mutation();
         if retained_reuse::copy_selected_generation_except(
             cx,
             &candidate,
@@ -1511,9 +1509,7 @@ impl FsfsRuntime {
         input.daemon = false;
         input.daemon_socket = None;
         let candidate = self.clone().with_cli_input(input);
-        let rewritten = retained_reuse::rewritten_by_mutation(frankensearch_core::exp::enabled(
-            frankensearch_core::exp::Switch::C1b,
-        ));
+        let rewritten = retained_reuse::rewritten_by_mutation();
         let predecessor = retained_reuse::copy_selected_generation_except(
             cx,
             &candidate,
