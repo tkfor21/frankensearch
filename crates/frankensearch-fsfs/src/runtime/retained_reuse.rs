@@ -1167,8 +1167,8 @@ struct CopyStats {
     /// Each copied file's destination path, length and SHA-256 of the bytes
     /// read from the source.
     copied: Vec<(PathBuf, u64, [u8; 32])>,
-    /// Experiment C3: flush the copy with plain `fsync(2)`s; the candidate's
-    /// seal plain-fsyncs it again and ends with one full flush.
+    /// Flush the copy with plain `fsync(2)`s; the candidate's seal flushes it
+    /// again and ends with one full flush.
     plain_flush: bool,
 }
 

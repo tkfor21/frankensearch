@@ -1359,26 +1359,26 @@ fn delete_flushes(fixture: &Fixture, base: &Path, tag: &str, switches: &[&str]) 
     (syncs("copy_candidate"), syncs("seal_flush"))
 }
 
+/// On APFS (the test temp folder on macOS) a delete's copy and seal make
+/// exactly one full flush, the seal's last; before plain candidate flushes
+/// every copied and sealed object got one (about 41 per call on the measured
+/// store).
 #[test]
-fn c3_seal_ends_with_one_full_flush_and_round_trips_without_the_switch() {
+fn c3_seal_ends_with_one_full_flush_and_round_trips() {
     let fixture = Fixture::lexical_store();
     let base = fixture.directory.path().join("c3-base");
     copy_dir(&fixture.store, &base);
-    let off = delete_flushes(&fixture, &base, "c3-off", &[]);
-    let on = delete_flushes(&fixture, &base, "c3-on", &["FSFS_EXP_C3"]);
-    eprintln!("C3 full flushes (copy_candidate, seal_flush): off {off:?}, on {on:?}");
-    assert!(off.0 > 0 && off.1 > 1, "switch-off flushes {off:?}");
-    assert_eq!(
-        on,
-        (0, 1),
-        "C3 must leave exactly the seal's final full flush"
-    );
-    // The C3 store opens, verifies and accepts mutations with nothing set.
-    assert_eq!(
-        fixture.hit_names(&[]),
-        ["beta.md", "gamma.md"],
-        "switch-off reader of the C3 generation"
-    );
+    let flushes = delete_flushes(&fixture, &base, "c3", &[]);
+    eprintln!("full flushes (copy_candidate, seal_flush): {flushes:?}");
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(
+            flushes,
+            (0, 1),
+            "a seal must leave exactly its final full flush"
+        );
+    }
+    // The store opens, verifies and accepts mutations.
+    assert_eq!(fixture.hit_names(&[]), ["beta.md", "gamma.md"]);
     let deleted = execute(&mut fixture.command("delete", &["beta.md"]));
     assert_eq!(json_output(&deleted)["data"]["deleted"], 1);
     fixture.mutate(
@@ -1505,6 +1505,6 @@ fn kill_loop(
 #[ignore = "kill loop: spawns and SIGKILLs 24 deletes; run with --include-ignored"]
 fn c3_killed_deletes_leave_the_old_or_the_new_generation() {
     let fixture = Fixture::lexical_store();
-    let outcomes = kill_loop(&fixture, &["FSFS_EXP_C3"], 24, 0xC3);
+    let outcomes = kill_loop(&fixture, &[], 24, 0xC3);
     assert_eq!(outcomes.len(), 24);
 }
