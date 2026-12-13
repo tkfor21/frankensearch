@@ -1,9 +1,9 @@
-//! Opt-in experiment switches, stage timers, and I/O counters.
+//! Opt-in stage timers and I/O counters.
 //!
-//! Everything here is inert unless the matching environment variable is set:
-//! `FSFS_EXP_<LABEL>=1` turns on one experiment switch, and
-//! `FSFS_EXP_STAGE_TIMING=<path>` turns on stage timing and names the file that
-//! receives one JSON line per finished stage.
+//! Everything here is inert unless `FSFS_EXP_STAGE_TIMING=<path>` is set: it
+//! turns on stage timing and names the file that receives one JSON line per
+//! finished stage. There are no feature switches: every adopted change is the
+//! default (bd-hp-decide-switch-adoption-huy7q, bd-dv0dx).
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -13,73 +13,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const TIMING_ENV: &str = "FSFS_EXP_STAGE_TIMING";
-
-/// One experiment switch. Each is enabled by `FSFS_EXP_<LABEL>=1`.
-///
-/// Only switches some code still reads are listed: the adopted changes became
-/// the default and the rest were dropped (bd-hp-decide-switch-adoption-huy7q).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Switch {
-    /// Remember verified file digests between calls (until bd-dv0dx).
-    C2,
-}
-
-impl Switch {
-    /// Every switch, in declaration order.
-    pub const ALL: &'static [Self] = &[Self::C2];
-
-    /// Environment variable that enables this switch.
-    #[must_use]
-    pub const fn env_name(self) -> &'static str {
-        match self {
-            Self::C2 => "FSFS_EXP_C2",
-        }
-    }
-
-    /// Short label used in reports, such as `C2`.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::C2 => "C2",
-        }
-    }
-
-    const fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// A switch is on only for the literal value `1`.
-#[must_use]
-pub fn switch_from_env_value(value: Option<&str>) -> bool {
-    value == Some("1")
-}
-
-fn switch_table() -> &'static [bool] {
-    static TABLE: OnceLock<Vec<bool>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        Switch::ALL
-            .iter()
-            .map(|switch| switch_from_env_value(std::env::var(switch.env_name()).ok().as_deref()))
-            .collect()
-    })
-}
-
-/// Whether `switch` is enabled. The environment is read once per process.
-#[must_use]
-pub fn enabled(switch: Switch) -> bool {
-    switch_table()[switch.index()]
-}
-
-/// Labels of every enabled switch, in declaration order.
-#[must_use]
-pub fn enabled_labels() -> Vec<&'static str> {
-    Switch::ALL
-        .iter()
-        .filter(|switch| enabled(**switch))
-        .map(|switch| switch.label())
-        .collect()
-}
 
 fn timing_path() -> Option<&'static str> {
     static PATH: OnceLock<Option<String>> = OnceLock::new();
@@ -211,11 +144,9 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-fn render_lines(sink: &Sink, operation: &str, switches: &[&str]) -> Vec<String> {
-    let switches_json = {
-        let quoted: Vec<String> = switches.iter().map(|label| json_string(label)).collect();
-        format!("[{}]", quoted.join(","))
-    };
+/// Line format version 2: version 1 ended with a `switches` array, removed
+/// with the last feature switch.
+fn render_lines(sink: &Sink, operation: &str) -> Vec<String> {
     let pid = std::process::id();
     let op = json_string(operation);
     let Ok(records) = sink.lock() else {
@@ -225,7 +156,7 @@ fn render_lines(sink: &Sink, operation: &str, switches: &[&str]) -> Vec<String> 
         .iter()
         .map(|r| {
             format!(
-                "{{\"v\":1,\"pid\":{pid},\"op\":{op},\"stage\":{},\"ns\":{},\"read_bytes\":{},\"write_bytes\":{},\"files\":{},\"syncs\":{},\"switches\":{switches_json}}}",
+                "{{\"v\":2,\"pid\":{pid},\"op\":{op},\"stage\":{},\"ns\":{},\"read_bytes\":{},\"write_bytes\":{},\"files\":{},\"syncs\":{}}}",
                 json_string(r.stage),
                 r.ns,
                 r.read_bytes,
@@ -240,7 +171,7 @@ fn render_lines(sink: &Sink, operation: &str, switches: &[&str]) -> Vec<String> 
 /// One JSON line per finished stage, in completion order.
 #[must_use]
 pub fn render_report(operation: &str) -> Vec<String> {
-    render_lines(global_sink(), operation, &enabled_labels())
+    render_lines(global_sink(), operation)
 }
 
 fn write_lines_to(path: &Path, lines: &[String]) -> std::io::Result<()> {
@@ -276,34 +207,9 @@ pub fn write_report(operation: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     static SERIAL: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn switch_env_names_are_unique_and_prefixed() {
-        assert_eq!(Switch::ALL.len(), 1);
-        let mut seen = HashSet::new();
-        for switch in Switch::ALL {
-            assert!(switch.env_name().starts_with("FSFS_EXP_"));
-            assert!(
-                seen.insert(switch.env_name()),
-                "duplicate {}",
-                switch.env_name()
-            );
-        }
-        assert_eq!(Switch::C2.env_name(), "FSFS_EXP_C2");
-        assert_eq!(Switch::C2.label(), "C2");
-    }
-
-    #[test]
-    fn only_literal_one_enables() {
-        assert!(switch_from_env_value(Some("1")));
-        for value in [None, Some(""), Some("0"), Some("true")] {
-            assert!(!switch_from_env_value(value), "{value:?}");
-        }
-    }
 
     #[test]
     fn stage_guard_records_counter_deltas() {
@@ -342,13 +248,13 @@ mod tests {
         let _serial = SERIAL.lock().unwrap();
         let sink = Arc::new(Mutex::new(Vec::new()));
         drop(stage_in(&sink, "total", true));
-        let lines = render_lines(&sink, "index", &["A1", "B3a"]);
+        let lines = render_lines(&sink, "index");
         assert_eq!(lines.len(), 1);
         let value: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
-        assert_eq!(value["v"], 1);
+        assert_eq!(value["v"], 2);
         assert_eq!(value["op"], "index");
         assert_eq!(value["stage"], "total");
-        assert_eq!(value["switches"], serde_json::json!(["A1", "B3a"]));
+        assert!(value.get("switches").is_none(), "{value}");
         let keys = [
             "\"v\"",
             "\"pid\"",
@@ -359,7 +265,6 @@ mod tests {
             "\"write_bytes\"",
             "\"files\"",
             "\"syncs\"",
-            "\"switches\"",
         ];
         let positions: Vec<usize> = keys.iter().map(|k| lines[0].find(k).unwrap()).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{}", lines[0]);

@@ -244,7 +244,7 @@ fn assert_report(path: &Path, op: &str, required: &[&str], observed: &[(&str, us
     let lines = report_lines(path);
     let counts = stage_counts(&lines);
     for line in &lines {
-        assert_eq!(line["v"], 1, "{line}");
+        assert_eq!(line["v"], 2, "{line}");
         assert_eq!(line["op"], op, "{line}");
         assert!(ns(line) > 0, "{line}");
     }
@@ -747,6 +747,9 @@ fn delete_counts_flushes_and_bytes() {
     let fixture = Fixture::lexical_store();
     let predecessor = sole_generation(&fixture.store);
     let before = tree_sizes(&predecessor);
+    // Without a digest receipt the first admission reads every file, so its
+    // counters are exact (a receipt would serve a timing-dependent share).
+    drop_digest_receipts(&fixture.store);
     let timing = fixture.timing_path();
     let output = execute(fixture.command("delete", "json").env(TIMING_ENV, &timing));
     let value = json_output(&output, true);
@@ -761,15 +764,15 @@ fn delete_counts_flushes_and_bytes() {
     eprintln!("predecessor {before:?}\ncandidate {after:?}");
     print_lines(&lines);
 
-    // `seal_flush` syncs every file and directory of the sealed candidate
-    // (`sync_tree`), then the generations folder.
+    // `seal_flush` flushes every file and directory of the sealed candidate
+    // and the generations folder with a plain fsync, which is not counted,
+    // then makes one counted full flush (on Unix; on a filesystem where the
+    // full flush is not a documented barrier each object gets a full flush).
     let seal_flush = stage_lines(&lines, "seal_flush");
     assert_eq!(seal_flush.len(), 1);
-    assert!(counter(seal_flush[0], "syncs") >= after.files);
-    assert_eq!(
-        counter(seal_flush[0], "syncs"),
-        after.files + after.dirs + 1
-    );
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(counter(seal_flush[0], "syncs"), 1);
+    }
 
     // The first `admit_hash` line is the first hash in this process, so the
     // digest memo is empty and every inventory file is read. The inventory is
@@ -783,24 +786,26 @@ fn delete_counts_flushes_and_bytes() {
     );
     assert_eq!(counter(admit[0], "files"), before.files - 1);
 
-    // `copy_candidate` byte-copies the predecessor's non-segment files (the
+    // `copy_candidate` clones the predecessor's non-segment files (the
     // segments are hard-linked) except the top-level control artifacts
-    // `copy_tree` skips: the bundle manifest and the reuse receipt here. So the
-    // brief's "equals all non-segment files" is short by those. Each copied
-    // byte is read twice (copy pass, verification pass). The second
-    // `admit_hash` line runs inside this stage (`store.active`), and any bytes
-    // it reads on a digest-memo miss are part of this stage's reads too.
+    // `copy_tree` skips: the bundle manifest and the reuse receipt here. A
+    // clone writes nothing and is read once (hashed); where cloning is
+    // unsupported the byte copy writes each byte and reads it twice (copy
+    // pass, verification pass). The second `admit_hash` line runs inside this
+    // stage (`store.active`), and any bytes it reads on a digest-memo miss
+    // are part of this stage's reads too.
     let copy = stage_lines(&lines, "copy_candidate");
     assert_eq!(copy.len(), 1);
     let copied = before.non_segment - before.excluded;
-    assert_eq!(counter(copy[0], "write_bytes"), copied);
-    assert_eq!(
-        counter(copy[0], "read_bytes"),
-        2 * copied + counter(admit[1], "read_bytes")
-    );
-    // One sync per copied file and one per copied directory.
-    let copied_files = before.files - before.segments - before.excluded_files;
-    assert_eq!(counter(copy[0], "syncs"), copied_files + before.dirs);
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(counter(copy[0], "write_bytes"), 0);
+        assert_eq!(
+            counter(copy[0], "read_bytes"),
+            copied + counter(admit[1], "read_bytes")
+        );
+    }
+    // Copied files and directories get a plain fsync, which is not counted.
+    assert_eq!(counter(copy[0], "syncs"), 0);
 
     // `quill_publish` is two lines per mutation (flush, then
     // `finish_bulk_load`). The brief's five syncs is the first line alone.
@@ -815,6 +820,7 @@ fn search_counts_admit_bytes() {
     let fixture = Fixture::lexical_store();
     let generation = sole_generation(&fixture.store);
     let sizes = tree_sizes(&generation);
+    drop_digest_receipts(&fixture.store);
     let timing = fixture.timing_path();
     let output = execute(
         fixture
@@ -826,14 +832,52 @@ fn search_counts_admit_bytes() {
     let lines = report_lines(&timing);
     eprintln!("generation {sizes:?}");
     print_lines(&lines);
-    // A fresh process reads every inventory file; the bundle manifest is not
-    // in its own inventory, so the brief's "generation's total size" is short
-    // by exactly the manifest.
+    // Without a digest receipt a fresh process reads every inventory file;
+    // the bundle manifest is not in its own inventory, so the brief's
+    // "generation's total size" is short by exactly the manifest.
     let admit = stage_lines(&lines, "admit_hash");
     assert_eq!(admit.len(), 1);
     assert_eq!(counter(admit[0], "read_bytes"), sizes.all - sizes.manifest);
     assert_eq!(counter(admit[0], "files"), sizes.files - 1);
     assert_eq!(counter(admit[0], "syncs"), 0);
+
+    // That admission recorded a receipt; once the files' stamps have
+    // settled, the next process is served by it and reads nothing.
+    std::thread::sleep(Duration::from_millis(250));
+    let primed = fixture.timing_path().with_extension("primed.jsonl");
+    json_output(
+        &execute(
+            fixture
+                .command("search", "json")
+                .arg("--no-daemon")
+                .env(TIMING_ENV, &primed),
+        ),
+        true,
+    );
+    let settled = fixture.timing_path().with_extension("settled.jsonl");
+    json_output(
+        &execute(
+            fixture
+                .command("search", "json")
+                .arg("--no-daemon")
+                .env(TIMING_ENV, &settled),
+        ),
+        true,
+    );
+    let admit = stage_lines(&report_lines(&settled), "admit_hash")
+        .iter()
+        .map(|line| counter(line, "read_bytes"))
+        .sum::<u64>();
+    assert_eq!(admit, 0, "a settled receipt must spare every read");
+}
+
+/// Remove the store's digest receipts (a cache), so the next admission reads
+/// every file.
+fn drop_digest_receipts(store: &Path) {
+    let receipts = store.join("digest-receipts");
+    if receipts.exists() {
+        fs::remove_dir_all(&receipts).expect("remove digest receipts");
+    }
 }
 
 #[test]

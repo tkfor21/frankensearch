@@ -1311,6 +1311,9 @@ mod retained_recovery_tests {
         generation
     }
 
+    /// Every file under the store `root`, except the digest receipts at
+    /// `<root>/digest-receipts/`: a receipt is a cache of verified digests that
+    /// any admission may record (read-only ones included), never store state.
     fn file_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut directories = vec![root.to_path_buf()];
@@ -1318,6 +1321,9 @@ mod retained_recovery_tests {
             for entry in fs::read_dir(directory).unwrap() {
                 let entry = entry.unwrap();
                 if entry.file_type().unwrap().is_dir() {
+                    if entry.path() == root.join("digest-receipts") {
+                        continue;
+                    }
                     directories.push(entry.path());
                 } else {
                     files.insert(

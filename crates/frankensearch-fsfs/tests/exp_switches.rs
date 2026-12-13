@@ -1,10 +1,13 @@
-//! Production-executable correctness checks for opt-in experiment switches.
+//! Production-executable correctness checks for the fork hot-path changes
+//! that are now fsfs's default behavior (clone and skip on copy, parallel
+//! hashing, digest receipts, one durability barrier per seal, balanced tier
+//! merges, the compiled tokenizer cache).
 //!
-//! Switch and timing variables are set only on the spawned child, never on
-//! this test process. Each check runs the same command on identical
-//! lexical-only stores with the switch off and on, and then requires that a
-//! store mutated with the switch on still opens, searches and accepts another
-//! mutation with nothing set.
+//! There are no feature switches. Each check compares against a fixed
+//! expected result, a fallback path that still exists, or the predecessor
+//! generation, and requires that a mutated store still opens, searches and
+//! accepts another mutation. The timing variable is set only on the spawned
+//! child, never on this test process.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -344,9 +347,8 @@ impl Fixture {
     }
 }
 
-/// Files whose bytes embed something run-specific, compared by name only. A
-/// second switch-off run of the same mutation is printed beside them as
-/// evidence (Quill's manifests carry a time in seconds, so two quick runs can
+/// Files whose bytes embed something run-specific, compared by name only
+/// (Quill's manifests carry a time in seconds, so two quick runs can
 /// agree on them by chance).
 const RUN_SPECIFIC: &[&str] = &[
     // The seal inventory: the generation id and the digests of the files below.
@@ -381,7 +383,7 @@ impl Fixture {
             .to_owned()
     }
 
-    /// A search with C2 on: its hits, and the bytes its admission read.
+    /// A search: its hits, and the bytes its admission read.
     fn c2_search(&self, label: &str) -> (Vec<String>, u64) {
         let timing = self
             .directory
@@ -389,7 +391,6 @@ impl Fixture {
             .join(format!("timing-c2-{label}.jsonl"));
         let output = execute(
             self.command("search", &["sharedtoken", "--no-daemon"])
-                .env("FSFS_EXP_C2", "1")
                 .env(TIMING_ENV, &timing),
         );
         let value = json_output(&output);
@@ -407,12 +408,6 @@ impl Fixture {
             .filter(|line| line["stage"] == "admit_hash")
             .collect();
         assert!(!admits.is_empty(), "{label}: no admit_hash stage");
-        assert!(
-            admits
-                .iter()
-                .all(|line| line["switches"] == serde_json::json!(["C2"])),
-            "{label}: {admits:?}"
-        );
         let read = admits
             .iter()
             .map(|line| line["read_bytes"].as_u64().expect("read_bytes"))
@@ -424,16 +419,17 @@ impl Fixture {
         (paths, read)
     }
 
-    /// Exit code of a search, with or without C2, that must fail.
-    fn failing_search(&self, c2: bool) -> Option<i32> {
-        let mut command = self.command("search", &["sharedtoken", "--no-daemon"]);
-        if c2 {
-            command.env("FSFS_EXP_C2", "1");
-        }
-        let output = execute(&mut command);
+    /// Exit code of a search that must fail.
+    fn failing_search(&self) -> Option<i32> {
+        let output = execute(&mut self.command("search", &["sharedtoken", "--no-daemon"]));
         assert!(
             !output.status.success(),
-            "a tampered store was admitted (C2 {c2}): {}",
+            "a tampered store was admitted: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        eprintln!(
+            "tampered search: exit {:?}, {}",
+            output.status.code(),
             String::from_utf8_lossy(&output.stdout)
         );
         output.status.code()
@@ -555,13 +551,15 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     };
     let off = names(fixture.search_paths());
     assert_eq!(off, all);
-    assert!(!fixture.receipts().exists(), "switch off wrote a receipt");
 
-    // First C2 admission reads and records; the second reads nothing.
+    // After the files settle, the next admission reads whatever no receipt
+    // vouched for yet (the seal's and the search above recorded what had
+    // settled, so this can be nothing) and records; the one after reads
+    // nothing.
     std::thread::sleep(C2_SETTLE);
     let (hits, read) = fixture.c2_search("first");
     assert_eq!(names(hits), off);
-    assert!(read > 0, "the first admission must read");
+    eprintln!("C2 first settled admission read {read} bytes");
     let receipt = fixture
         .receipts()
         .join(format!("{}.v1", fixture.current_generation()));
@@ -570,7 +568,7 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     assert_eq!(names(hits), off);
     assert_eq!(read, 0, "a matching receipt must spare every read");
 
-    // A C2 mutation admits its predecessor from the primed receipt, so every
+    // A mutation admits its predecessor from the primed receipt, so every
     // admission of the predecessor reads nothing. Receipt hits are NOT put
     // in the in-process memo (only real reads are), so retention's plain
     // verification reads the predecessor's files itself, once. It records
@@ -578,9 +576,8 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     //
     // Retention does re-admit the successor it just sealed. Whether those
     // files are read again depends on whether their ctimes had settled
-    // (100 ms) when sealed, so that number varies between runs with the
-    // switch on or off; it is bounded here, not compared against a
-    // switch-off run (which flaked: its own number varies the same way).
+    // (100 ms) when sealed, so that number varies between runs; it is
+    // bounded here.
     let predecessor = fixture
         .store
         .join("generations")
@@ -590,7 +587,6 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     let deleted = execute(
         fixture
             .command("delete", &["alpha.md"])
-            .env("FSFS_EXP_C2", "1")
             .env(TIMING_ENV, &timing),
     );
     let admits = stage_reads(&timing, "admit_hash");
@@ -646,7 +642,7 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     let (hits, read) = fixture.c2_search("after-delete-again");
     assert_eq!(names(hits), remaining);
     assert_eq!(read, 0);
-    eprintln!("C2 first admission after a C2 delete read {after_seal} bytes");
+    eprintln!("C2 first admission after a delete read {after_seal} bytes");
 
     // A garbage receipt is ignored: same hits, every file read.
     fs::write(&receipt, b"\x00\xffnot a receipt").expect("corrupt receipt");
@@ -654,18 +650,16 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     assert_eq!(names(hits), remaining);
     assert!(read > 0, "a garbage receipt must not spare reads");
 
-    // Nothing set: the receipts folder is ignored by search and mutation.
-    assert_eq!(names(fixture.search_paths()), remaining);
+    // A second delete seals its own receipt.
     let again = execute(&mut fixture.command("delete", &["beta.md"]));
     assert_eq!(json_output(&again)["data"]["deleted"], 1);
     assert_eq!(names(fixture.search_paths()), vec!["gamma.md".to_owned()]);
-    assert!(fixture.receipts().is_dir());
-    let unreceipted = fixture
+    let receipted = fixture
         .receipts()
         .join(format!("{}.v1", fixture.current_generation()));
-    assert!(!unreceipted.exists(), "switch-off delete wrote a receipt");
+    assert!(receipted.is_file(), "the delete's seal wrote no receipt");
 
-    // Receipted again, then tampered: C2 must fail exactly as switch-off.
+    // Receipted, then tampered: admission must refuse the store.
     std::thread::sleep(C2_SETTLE);
     fixture.c2_search("before-tamper");
     let (_, read) = fixture.c2_search("receipted");
@@ -673,8 +667,7 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     let target = fixture.tamper_target();
     let original = flip_first_byte(&target, false);
     std::thread::sleep(C2_SETTLE);
-    let c2_code = fixture.failing_search(true);
-    assert_eq!(c2_code, fixture.failing_search(false), "tamper exit codes");
+    assert_eq!(fixture.failing_search(), TAMPERED_EXIT, "tamper exit code");
 
     // Healthy again, receipted again, then tampered with mtime restored.
     put_first_byte(&target, original);
@@ -686,13 +679,17 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     assert_eq!(read, 0);
     flip_first_byte(&target, true);
     std::thread::sleep(C2_SETTLE);
-    let c2_code = fixture.failing_search(true);
     assert_eq!(
-        c2_code,
-        fixture.failing_search(false),
-        "tamper with restored mtime exit codes"
+        fixture.failing_search(),
+        TAMPERED_EXIT,
+        "tamper with restored mtime exit code"
     );
 }
+
+/// Exit code of a search on a store whose selected generation no longer
+/// matches its sealed inventory (observed at this commit; it equaled the
+/// receipt-free admission's code while that path existed).
+const TAMPERED_EXIT: Option<i32> = Some(1);
 
 /// A generation id of the store's exact shape that no store minted.
 const FOREIGN_GENERATION: &str = "g-0123456789abcdef0123456789abcdef-01234567-0123456789abcdef";
@@ -728,7 +725,10 @@ fn plant_old(path: &Path, bytes: &[u8]) {
 fn c2_receipt_cleanup_keeps_receipts_bounded_and_spares_foreign_names() {
     let fixture = Fixture::lexical_store();
     let receipts = fixture.receipts();
-    fs::create_dir(&receipts).expect("receipts folder");
+    assert!(
+        receipts.is_dir(),
+        "indexing's seal wrote no receipts folder"
+    );
     fs::write(receipts.join("notes.txt"), b"a user's note").expect("plant note");
     let stale = format!(".{FOREIGN_GENERATION}.4242.1765000000123456789.tmp");
     plant_old(&receipts.join(&stale), b"abandoned");
@@ -745,7 +745,7 @@ fn c2_receipt_cleanup_keeps_receipts_bounded_and_spares_foreign_names() {
     for n in 0..mutations {
         std::thread::sleep(C2_SETTLE);
         let input = format!("{{\"id\":\"c2-{n}.md\",\"text\":\"sharedtoken c2 number {n}\"}}\n");
-        fixture.mutate("append-batch", &[], input.as_bytes(), &["FSFS_EXP_C2"]);
+        fixture.mutate("append-batch", &[], input.as_bytes());
         let present = listing(&generations);
         let receipted: Vec<String> = listing(&receipts)
             .into_iter()
@@ -795,36 +795,6 @@ fn c2_receipt_cleanup_keeps_receipts_bounded_and_spares_foreign_names() {
     assert_eq!(read, 0, "the surviving receipt must spare every read");
 }
 
-#[test]
-fn c2_off_mutation_leaves_the_receipts_folder_untouched() {
-    let fixture = Fixture::lexical_store();
-    let receipts = fixture.receipts();
-    fs::create_dir(&receipts).expect("receipts folder");
-    let orphan = receipts.join(format!("{FOREIGN_GENERATION}.v1"));
-    let stale = receipts.join(format!(
-        ".{FOREIGN_GENERATION}.4242.1765000000123456789.tmp"
-    ));
-    plant_old(&orphan, b"orphan");
-    plant_old(&stale, b"abandoned");
-    let before = digests(&receipts);
-    let stamps = |path: &Path| {
-        fs::metadata(path)
-            .expect("metadata")
-            .modified()
-            .expect("mtime")
-    };
-    let (orphan_mtime, stale_mtime) = (stamps(&orphan), stamps(&stale));
-    let generations = fixture.store.join("generations");
-    for n in 0..3 {
-        let input = format!("{{\"id\":\"off-{n}.md\",\"text\":\"sharedtoken off number {n}\"}}\n");
-        fixture.mutate("append-batch", &[], input.as_bytes(), &[]);
-    }
-    assert!(listing(&generations).len() < 4, "retention retired nothing");
-    assert_eq!(digests(&receipts), before);
-    assert_eq!(stamps(&orphan), orphan_mtime);
-    assert_eq!(stamps(&stale), stale_mtime);
-}
-
 /// Every timing line of one stage.
 fn stage_lines(timing: &Path, stage: &str) -> Vec<Value> {
     fs::read_to_string(timing)
@@ -845,22 +815,15 @@ fn generation_of(value: &Value) -> PathBuf {
 }
 
 impl Fixture {
-    /// Run a mutation with the given switches; return the published generation.
-    fn mutate(&self, command: &str, args: &[&str], input: &[u8], switches: &[&str]) -> PathBuf {
+    /// Run a mutation; return the published generation.
+    fn mutate(&self, command: &str, args: &[&str], input: &[u8]) -> PathBuf {
         let mut child = self.command(command, args);
-        for switch in switches {
-            child.env(switch, "1");
-        }
         generation_of(&json_output(&execute_with_input(&mut child, input)))
     }
 
-    /// File names of the hits for `sharedtoken`, from a process with the
-    /// given switches.
-    fn hit_names(&self, switches: &[&str]) -> Vec<String> {
+    /// File names of the hits for `sharedtoken`.
+    fn hit_names(&self) -> Vec<String> {
         let mut child = self.command("search", &["sharedtoken", "--no-daemon"]);
-        for switch in switches {
-            child.env(switch, "1");
-        }
         let value = json_output(&execute(&mut child));
         let mut names: Vec<String> = value["data"]["hits"]
             .as_array()
@@ -941,13 +904,15 @@ fn copied_generation_keeps_reproducible_bytes() {
         // against the predecessor: a segment it kept is byte-identical.
         for (name, digest) in &files {
             if let Some(before) = base_files.get(name)
-                && name.ends_with(".fslx")
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("fslx"))
             {
                 assert_eq!(digest, before, "{command}: {name} changed");
             }
         }
         // Round trip.
-        let names = fixture.hit_names(&[]);
+        let names = fixture.hit_names();
         match command {
             "delete" => assert!(!names.contains(&"alpha.md".to_owned()), "{names:?}"),
             "append-batch" => assert!(names.contains(&"delta.md".to_owned()), "{names:?}"),
@@ -968,7 +933,11 @@ fn copied_generation_keeps_reproducible_bytes() {
 
 /// Lowercase hex of a digest.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 /// SHA-256 of the vector tier after each mutation of the semantic fixture,
@@ -998,13 +967,9 @@ const COPY_VECTOR_DIGESTS: [(&str, &str, &str); 4] = [
 ];
 
 impl Fixture {
-    /// Every hit for `query` as (path, score), in ranked order, from a process
-    /// with the given switches.
-    fn ranked_hits(&self, query: &str, switches: &[&str]) -> Vec<(String, String)> {
+    /// Every hit for `query` as (path, score), in ranked order.
+    fn ranked_hits(&self, query: &str) -> Vec<(String, String)> {
         let mut child = self.command("search", &[query, "--no-daemon", "--limit", "100"]);
-        for switch in switches {
-            child.env(switch, "1");
-        }
         let value = json_output(&execute(&mut child));
         value["data"]["hits"]
             .as_array()
@@ -1053,9 +1018,9 @@ fn mutations_match(
             let generation = generation_of(&json_output(&output));
             let files = digests(&generation);
             prepare();
-            let hits = fixture.ranked_hits("sharedtoken", &[]);
+            let hits = fixture.ranked_hits("sharedtoken");
             prepare();
-            let on_hits = fixture.ranked_hits("sharedtoken delta", &[]);
+            let on_hits = fixture.ranked_hits("sharedtoken delta");
             assert!(!hits.is_empty(), "{command} {label}");
             if label != "reference" {
                 prepare();
@@ -1066,7 +1031,7 @@ fn mutations_match(
                     "{command} {label}"
                 );
                 prepare();
-                let after = fixture.ranked_hits("sharedtoken", &[]);
+                let after = fixture.ranked_hits("sharedtoken");
                 assert!(!after.is_empty(), "{command} {label}");
                 assert!(
                     after.iter().all(|(path, _)| !path.ends_with("beta.md")),
@@ -1138,7 +1103,7 @@ fn one_document_appends_rewrite_fewer_segment_bytes_than_the_ordinary_policy() {
     for n in 0..64 {
         let input =
             format!("{{\"id\":\"e3-{n}.md\",\"text\":\"sharedtoken e3token number {n}\"}}\n");
-        let generation = fixture.mutate("append-batch", &[], input.as_bytes(), &[]);
+        let generation = fixture.mutate("append-batch", &[], input.as_bytes());
         let current = quill_segments(&generation);
         written += current
             .iter()
@@ -1158,9 +1123,9 @@ fn one_document_appends_rewrite_fewer_segment_bytes_than_the_ordinary_policy() {
     );
     assert!(peak <= 32, "peak segment count {peak}");
 
-    let hits = fixture.ranked_hits("e3token", &[]);
+    let hits = fixture.ranked_hits("e3token");
     assert_eq!(hits.len(), 64);
-    let shared = fixture.ranked_hits("sharedtoken", &[]);
+    let shared = fixture.ranked_hits("sharedtoken");
     assert!(
         shared.len() > hits.len(),
         "sharedtoken finds the fixture's documents and the 64 appends"
@@ -1168,7 +1133,7 @@ fn one_document_appends_rewrite_fewer_segment_bytes_than_the_ordinary_policy() {
     // Deletes stay applied through the merges.
     let deleted = execute(&mut fixture.command("delete", &["e3-5.md"]));
     assert_eq!(json_output(&deleted)["data"]["deleted"], 1);
-    let after = fixture.ranked_hits("e3token", &[]);
+    let after = fixture.ranked_hits("e3token");
     assert_eq!(after.len() + 1, hits.len());
     assert!(after.iter().all(|(path, _)| !path.ends_with("e3-5.md")));
 }
@@ -1217,7 +1182,7 @@ fn b3b_compiled_tokenizer_matches_the_ordinary_build() {
     let search_on = |store: &str, query: &str| {
         let parked = fixture.directory.path().join(store);
         fs::rename(&parked, &fixture.store).expect("put the store in place");
-        let hits = fixture.ranked_hits(query, &[]);
+        let hits = fixture.ranked_hits(query);
         fs::rename(&fixture.store, &parked).expect("park the store");
         hits
     };
@@ -1239,8 +1204,8 @@ fn b3b_compiled_tokenizer_matches_the_ordinary_build() {
 }
 
 /// Full-flush counts (`syncs`) of the copy and seal stages of one delete of
-/// `alpha.md` on a copy of `base`, with `switches`.
-fn delete_flushes(fixture: &Fixture, base: &Path, tag: &str, switches: &[&str]) -> (u64, u64) {
+/// `alpha.md` on a copy of `base`.
+fn delete_flushes(fixture: &Fixture, base: &Path, tag: &str) -> (u64, u64) {
     let folder = fixture.directory.path();
     if fixture.store.exists() {
         fs::rename(&fixture.store, folder.join(format!("{tag}-aside"))).expect("set aside");
@@ -1249,9 +1214,6 @@ fn delete_flushes(fixture: &Fixture, base: &Path, tag: &str, switches: &[&str]) 
     let timing = folder.join(format!("timing-{tag}.jsonl"));
     let mut child = fixture.command("delete", &["alpha.md"]);
     child.env(TIMING_ENV, &timing);
-    for switch in switches {
-        child.env(switch, "1");
-    }
     assert_eq!(
         json_output(&execute(&mut child))["data"]["deleted"],
         1,
@@ -1275,7 +1237,7 @@ fn c3_seal_ends_with_one_full_flush_and_round_trips() {
     let fixture = Fixture::lexical_store();
     let base = fixture.directory.path().join("c3-base");
     copy_dir(&fixture.store, &base);
-    let flushes = delete_flushes(&fixture, &base, "c3", &[]);
+    let flushes = delete_flushes(&fixture, &base, "c3");
     eprintln!("full flushes (copy_candidate, seal_flush): {flushes:?}");
     if cfg!(target_vendor = "apple") {
         assert_eq!(
@@ -1285,19 +1247,18 @@ fn c3_seal_ends_with_one_full_flush_and_round_trips() {
         );
     }
     // The store opens, verifies and accepts mutations.
-    assert_eq!(fixture.hit_names(&[]), ["beta.md", "gamma.md"]);
+    assert_eq!(fixture.hit_names(), ["beta.md", "gamma.md"]);
     let deleted = execute(&mut fixture.command("delete", &["beta.md"]));
     assert_eq!(json_output(&deleted)["data"]["deleted"], 1);
     fixture.mutate(
         "append-batch",
         &[],
         b"{\"id\":\"omega.md\",\"text\":\"sharedtoken omega document\"}\n",
-        &[],
     );
-    assert_eq!(fixture.hit_names(&[]), ["gamma.md", "omega.md"]);
+    assert_eq!(fixture.hit_names(), ["gamma.md", "omega.md"]);
 }
 
-/// Outcome of one killed mutation, judged by a switch-off process.
+/// Outcome of one killed mutation, judged by a new process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum KillOutcome {
     /// The store still selects the generation the delete started from.
@@ -1319,25 +1280,17 @@ fn unit_sequence(seed: u64) -> impl Iterator<Item = f64> {
     })
 }
 
-/// Kill `fsfs delete alpha.md` (run with `switches`) with SIGKILL at `kills`
-/// delays spread over its duration, each on a fresh copy of the store; after
-/// each kill a switch-off process must find the old or the new generation,
-/// search it, and append to it. Returns (delay ms, outcome) per kill.
-fn kill_loop(
-    fixture: &Fixture,
-    switches: &[&str],
-    kills: u32,
-    seed: u64,
-) -> Vec<(u128, KillOutcome)> {
+/// Kill `fsfs delete alpha.md` with SIGKILL at `kills` delays spread over its
+/// duration, each on a fresh copy of the store; after each kill a new process
+/// must find the old or the new generation, search it, and append to it.
+/// Returns (delay ms, outcome) per kill.
+fn kill_loop(fixture: &Fixture, kills: u32, seed: u64) -> Vec<(u128, KillOutcome)> {
     let folder = fixture.directory.path().to_path_buf();
     let base = folder.join("kill-base");
     copy_dir(&fixture.store, &base);
     let old_generation = fixture.current_generation();
     let spawn = || {
         let mut child = fixture.command("delete", &["alpha.md"]);
-        for switch in switches {
-            child.env(switch, "1");
-        }
         child
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1375,7 +1328,7 @@ fn kill_loop(
             KillOutcome::New => &["beta.md", "gamma.md"],
         };
         assert_eq!(
-            fixture.hit_names(&[]),
+            fixture.hit_names(),
             expected,
             "kill {kill} after {delay:?}: {outcome:?}"
         );
@@ -1383,17 +1336,12 @@ fn kill_loop(
             "append-batch",
             &[],
             b"{\"id\":\"omega.md\",\"text\":\"sharedtoken omega document\"}\n",
-            &[],
         );
         assert!(appended.exists(), "kill {kill}");
         let mut after: Vec<&str> = expected.to_vec();
         after.push("omega.md");
         after.sort_unstable();
-        assert_eq!(
-            fixture.hit_names(&[]),
-            after,
-            "kill {kill} then a switch-off append"
-        );
+        assert_eq!(fixture.hit_names(), after, "kill {kill} then an append");
         outcomes.push((delay.as_millis(), outcome));
     }
     let old = outcomes
@@ -1401,7 +1349,7 @@ fn kill_loop(
         .filter(|(_, o)| *o == KillOutcome::Old)
         .count();
     eprintln!(
-        "kill loop {switches:?}: uninterrupted {duration:?}; {} kills: old {old}, new {}; {outcomes:?}",
+        "kill loop: uninterrupted {duration:?}; {} kills: old {old}, new {}; {outcomes:?}",
         outcomes.len(),
         outcomes.len() - old
     );
@@ -1412,6 +1360,6 @@ fn kill_loop(
 #[ignore = "kill loop: spawns and SIGKILLs 24 deletes; run with --include-ignored"]
 fn c3_killed_deletes_leave_the_old_or_the_new_generation() {
     let fixture = Fixture::lexical_store();
-    let outcomes = kill_loop(&fixture, &[], 24, 0xC3);
+    let outcomes = kill_loop(&fixture, 24, 0xC3);
     assert_eq!(outcomes.len(), 24);
 }
