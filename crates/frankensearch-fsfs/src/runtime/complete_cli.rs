@@ -789,7 +789,6 @@ impl FsfsRuntime {
     /// A failure is reported in the receipt, never returned: the publication
     /// it follows has already succeeded.
     pub(super) fn retire_superseded_generations(&self, cx: &Cx, root: &Path) -> RetentionOutcome {
-        let _stage = frankensearch_core::exp::stage("retention");
         let mode = self.generation_retention;
         let result = match mode {
             GenerationRetention::Off => return RetentionOutcome::Off,
@@ -1279,7 +1278,6 @@ impl FsfsRuntime {
         cx: &Cx,
         root: &Path,
     ) -> SearchResult<RetainedSearchReader> {
-        let _stage = frankensearch_core::exp::stage("search_open");
         self.open_retained_search_selection(cx, root, self.cli_input.retained_selection()?)
             .await
     }
@@ -1378,7 +1376,6 @@ impl FsfsRuntime {
         flags: SearchExecutionFlags,
         mut phase_sink: Option<super::SearchPhaseSink<'_>>,
     ) -> SearchResult<Vec<crate::output_schema::SearchPayload>> {
-        let _stage = frankensearch_core::exp::stage("search_query");
         let mode = self.search_mode_for_query(query, mode)?;
         let target = self.complete_explain_target.as_ref().ok_or_else(|| {
             complete_cli_error(

@@ -6,20 +6,19 @@
 //! There are no feature switches. Each check compares against a fixed
 //! expected result, a fallback path that still exists, or the predecessor
 //! generation, and requires that a mutated store still opens, searches and
-//! accepts another mutation. The timing variable is set only on the spawned
-//! child, never on this test process.
+//! accepts another mutation. Every check observes the store from outside the
+//! fsfs process: its output, its exit code and the files it leaves.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use frankensearch_fsfs::FsfsConfig;
 use serde_json::Value;
-
-const TIMING_ENV: &str = "FSFS_EXP_STAGE_TIMING";
 
 const MODEL_DIR_ENV: &str = "FSFS_COMPLETE_GENERATION_TEST_MODEL_DIR";
 
@@ -129,8 +128,8 @@ impl Fixture {
             .arg(&self.store)
             .args(["--format", "json", "--quiet"]);
         if self.semantic {
-            // As in `exp_stage_timing`: the semantic store reads its models
-            // from the configured cache, so the profile is not isolated.
+            // The semantic store reads its models from the configured cache,
+            // so the profile is not isolated.
             return child;
         }
         child
@@ -168,12 +167,6 @@ impl Fixture {
             .collect();
         paths.sort();
         paths
-    }
-
-    fn timing_path(&self) -> PathBuf {
-        let folder = self.directory.path().join("timing");
-        fs::create_dir_all(&folder).expect("timing folder");
-        folder.join("stages.jsonl")
     }
 }
 
@@ -246,23 +239,15 @@ fn normalized(stdout: &[u8], root: &Path) -> Value {
     value
 }
 
-/// A delete's copy clones or links every file: on APFS (the test temp
-/// folder on macOS) it writes no file data.
+/// A delete's copy clones or links every file, and the store it leaves
+/// searches and accepts another mutation. That a clone writes no file data
+/// is covered where it can be observed, by the unit tests beside the copy
+/// (`c1a_clone_is_byte_equal_distinct_inode_and_recorded_like_the_byte_copy`).
 #[test]
 fn c1a_delete_clones_and_round_trips() {
     let fixture = Fixture::lexical_store();
-    let timing = fixture.timing_path();
-    let output = execute(
-        fixture
-            .command("delete", &["alpha.md"])
-            .env(TIMING_ENV, &timing),
-    );
+    let output = execute(&mut fixture.command("delete", &["alpha.md"]));
     assert_eq!(json_output(&output)["data"]["deleted"], 1);
-    let copied = copy_line(&timing);
-    eprintln!("copy_candidate: {copied}");
-    if cfg!(target_vendor = "apple") {
-        assert_eq!(copied["write_bytes"], 0, "{copied}");
-    }
     assert_eq!(
         fixture.search_paths(),
         vec!["beta.md".to_owned(), "gamma.md".to_owned()]
@@ -313,18 +298,6 @@ fn digests(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     walk(root, root, &mut out);
     out
-}
-
-/// The single `copy_candidate` timing line of one command.
-fn copy_line(timing: &Path) -> Value {
-    let lines: Vec<Value> = fs::read_to_string(timing)
-        .expect("timing report")
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("one JSON object per line"))
-        .filter(|line| line["stage"] == "copy_candidate")
-        .collect();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    lines.into_iter().next().expect("one line")
 }
 
 impl Fixture {
@@ -383,16 +356,26 @@ impl Fixture {
             .to_owned()
     }
 
-    /// A search: its hits, and the bytes its admission read.
-    fn c2_search(&self, label: &str) -> (Vec<String>, u64) {
-        let timing = self
-            .directory
-            .path()
-            .join(format!("timing-c2-{label}.jsonl"));
-        let output = execute(
-            self.command("search", &["sharedtoken", "--no-daemon"])
-                .env(TIMING_ENV, &timing),
-        );
+    /// Identity and content of the selected generation's receipt, if any.
+    /// A receipt is published by temporary file and rename, so a rewrite
+    /// always changes the inode.
+    fn receipt_state(&self) -> Option<(u64, Vec<u8>)> {
+        self.receipt_state_of(&self.current_generation())
+    }
+
+    /// [`Self::receipt_state`] for the generation `id`.
+    fn receipt_state_of(&self, id: &str) -> Option<(u64, Vec<u8>)> {
+        let receipt = self.receipts().join(format!("{id}.v1"));
+        let inode = fs::metadata(&receipt).ok()?.ino();
+        Some((inode, fs::read(&receipt).ok()?))
+    }
+
+    /// A search: its hits, and whether its admission had to read any file.
+    /// Admission rewrites the receipt exactly when the receipt did not serve
+    /// every file, so an untouched receipt means nothing was read.
+    fn c2_search(&self, label: &str) -> (Vec<String>, bool) {
+        let before = self.receipt_state();
+        let output = execute(&mut self.command("search", &["sharedtoken", "--no-daemon"]));
         let value = json_output(&output);
         let mut paths: Vec<String> = value["data"]["hits"]
             .as_array()
@@ -401,21 +384,8 @@ impl Fixture {
             .map(|hit| hit["path"].as_str().unwrap_or_default().to_owned())
             .collect();
         paths.sort();
-        let admits: Vec<Value> = fs::read_to_string(&timing)
-            .expect("timing report")
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).expect("one JSON object per line"))
-            .filter(|line| line["stage"] == "admit_hash")
-            .collect();
-        assert!(!admits.is_empty(), "{label}: no admit_hash stage");
-        let read = admits
-            .iter()
-            .map(|line| line["read_bytes"].as_u64().expect("read_bytes"))
-            .sum();
-        eprintln!(
-            "C2 {label}: {} admit_hash stage(s), read_bytes {read}",
-            admits.len()
-        );
+        let read = self.receipt_state() != before;
+        eprintln!("C2 {label}: admission read files: {read}");
         (paths, read)
     }
 
@@ -450,41 +420,6 @@ impl Fixture {
         files.sort_by_key(|path| fs::metadata(path).expect("metadata").len());
         files.pop().expect("a generation file")
     }
-}
-
-/// `read_bytes` of each line for `stage` in a timing report, in order.
-fn stage_reads(timing: &Path, stage: &str) -> Vec<u64> {
-    let reads: Vec<u64> = fs::read_to_string(timing)
-        .expect("timing report")
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("one JSON object per line"))
-        .filter(|line| line["stage"] == stage)
-        .map(|line| line["read_bytes"].as_u64().expect("read_bytes"))
-        .collect();
-    assert!(
-        !reads.is_empty(),
-        "no {stage} stage in {}",
-        timing.display()
-    );
-    reads
-}
-
-/// Total length of every regular file under a generation directory.
-fn generation_bytes(generation: &Path) -> u64 {
-    fn walk(folder: &Path) -> u64 {
-        let mut total = 0;
-        for entry in fs::read_dir(folder).expect("read generation") {
-            let path = entry.expect("entry").path();
-            let metadata = fs::symlink_metadata(&path).expect("metadata");
-            if metadata.is_dir() {
-                total += walk(&path);
-            } else {
-                total += metadata.len();
-            }
-        }
-        total
-    }
-    walk(generation)
 }
 
 /// Flip the first byte of `path` in place, keeping its length; optionally put
@@ -557,51 +492,31 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     // settled, so this can be nothing) and records; the one after reads
     // nothing.
     std::thread::sleep(C2_SETTLE);
-    let (hits, read) = fixture.c2_search("first");
+    let (hits, _) = fixture.c2_search("first");
     assert_eq!(names(hits), off);
-    eprintln!("C2 first settled admission read {read} bytes");
     let receipt = fixture
         .receipts()
         .join(format!("{}.v1", fixture.current_generation()));
     assert!(receipt.is_file(), "no receipt at {}", receipt.display());
     let (hits, read) = fixture.c2_search("second");
     assert_eq!(names(hits), off);
-    assert_eq!(read, 0, "a matching receipt must spare every read");
+    assert!(!read, "a matching receipt must spare every read");
 
     // A mutation admits its predecessor from the primed receipt, so every
-    // admission of the predecessor reads nothing. Receipt hits are NOT put
-    // in the in-process memo (only real reads are), so retention's plain
-    // verification reads the predecessor's files itself, once. It records
-    // the new generation's receipt at seal.
+    // admission of the predecessor reads nothing and leaves that receipt
+    // untouched. It records the new generation's receipt at seal.
     //
-    // Retention does re-admit the successor it just sealed. Whether those
-    // files are read again depends on whether their ctimes had settled
-    // (100 ms) when sealed, so that number varies between runs; it is
-    // bounded here.
-    let predecessor = fixture
-        .store
-        .join("generations")
-        .join(fixture.current_generation());
-    let predecessor_bytes = generation_bytes(&predecessor);
-    let timing = fixture.directory.path().join("timing-c2-delete.jsonl");
-    let deleted = execute(
-        fixture
-            .command("delete", &["alpha.md"])
-            .env(TIMING_ENV, &timing),
-    );
-    let admits = stage_reads(&timing, "admit_hash");
-    let retention = stage_reads(&timing, "retention");
-    eprintln!("C2 delete: admit_hash {admits:?}, retention {retention:?}");
+    // Receipt hits are NOT put in the in-process memo (only real reads
+    // are), so retention's plain verification reads the predecessor's files
+    // itself. That read is not visible from outside the process; the unit
+    // tests beside the receipt code cover it.
+    let predecessor = fixture.current_generation();
+    let predecessor_receipt = fixture.receipt_state_of(&predecessor);
     assert!(
-        admits.len() >= 2,
-        "expected the predecessor's admissions and retention's: {admits:?}"
+        predecessor_receipt.is_some(),
+        "the predecessor is receipted"
     );
-    let (retention_admit, predecessor_admits) = admits.split_last().expect("admissions");
-    assert!(
-        predecessor_admits.iter().all(|read| *read == 0),
-        "every admission of the receipted predecessor must read nothing: {admits:?}"
-    );
-    assert_eq!(retention.len(), 1);
+    let deleted = execute(&mut fixture.command("delete", &["alpha.md"]));
     let deleted = json_output(&deleted);
     assert_eq!(deleted["data"]["deleted"], 1);
     let successor = deleted["data"]["generation_id"]
@@ -609,27 +524,10 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
         .unwrap_or_else(|| panic!("generation_id: {deleted}"))
         .to_owned();
     assert_eq!(successor, fixture.current_generation());
-    // Retention reads in its one admission of the selected successor (at
-    // most the successor's files once) and, outside it, the predecessor's
-    // files a receipt served: more than nothing, at most all of them once.
-    let successor_bytes = generation_bytes(&fixture.store.join("generations").join(&successor));
-    eprintln!(
-        "C2 delete: successor {successor_bytes} bytes, predecessor {predecessor_bytes} bytes"
-    );
-    assert!(
-        *retention_admit <= successor_bytes,
-        "retention's admission read {retention_admit} bytes, more than the successor's {successor_bytes}"
-    );
-    let outside = retention[0]
-        .checked_sub(*retention_admit)
-        .expect("retention reads include its admission's");
-    assert!(
-        outside > 0,
-        "retention trusted receipt-served digests without reading the predecessor"
-    );
-    assert!(
-        outside <= predecessor_bytes,
-        "retention read {outside} bytes outside its admission, more than the predecessor's {predecessor_bytes}"
+    assert_eq!(
+        fixture.receipt_state_of(&predecessor),
+        predecessor_receipt,
+        "every admission of the receipted predecessor must read nothing"
     );
     let receipt = fixture.receipts().join(format!("{successor}.v1"));
     assert!(receipt.is_file(), "seal wrote no receipt");
@@ -637,18 +535,17 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     let remaining = vec!["beta.md".to_owned(), "gamma.md".to_owned()];
     // Files written within the settling margin of the seal's final hash are
     // read once more here (all of them in this tiny store); then none.
-    let (hits, after_seal) = fixture.c2_search("after-delete");
+    let (hits, _) = fixture.c2_search("after-delete");
     assert_eq!(names(hits), remaining);
     let (hits, read) = fixture.c2_search("after-delete-again");
     assert_eq!(names(hits), remaining);
-    assert_eq!(read, 0);
-    eprintln!("C2 first admission after a delete read {after_seal} bytes");
+    assert!(!read);
 
     // A garbage receipt is ignored: same hits, every file read.
     fs::write(&receipt, b"\x00\xffnot a receipt").expect("corrupt receipt");
     let (hits, read) = fixture.c2_search("garbage-receipt");
     assert_eq!(names(hits), remaining);
-    assert!(read > 0, "a garbage receipt must not spare reads");
+    assert!(read, "a garbage receipt must not spare reads");
 
     // A second delete seals its own receipt.
     let again = execute(&mut fixture.command("delete", &["beta.md"]));
@@ -663,7 +560,7 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     std::thread::sleep(C2_SETTLE);
     fixture.c2_search("before-tamper");
     let (_, read) = fixture.c2_search("receipted");
-    assert_eq!(read, 0);
+    assert!(!read);
     let target = fixture.tamper_target();
     let original = flip_first_byte(&target, false);
     std::thread::sleep(C2_SETTLE);
@@ -674,9 +571,9 @@ fn c2_receipts_skip_admission_reads_and_never_mask_corruption() {
     std::thread::sleep(C2_SETTLE);
     let (hits, read) = fixture.c2_search("restored");
     assert_eq!(names(hits), vec!["gamma.md".to_owned()]);
-    assert!(read > 0);
+    assert!(read);
     let (_, read) = fixture.c2_search("restored-again");
-    assert_eq!(read, 0);
+    assert!(!read);
     flip_first_byte(&target, true);
     std::thread::sleep(C2_SETTLE);
     assert_eq!(
@@ -792,17 +689,7 @@ fn c2_receipt_cleanup_keeps_receipts_bounded_and_spares_foreign_names() {
     fixture.c2_search("cleanup-prime");
     let (hits, read) = fixture.c2_search("cleanup-used");
     assert_eq!(hits.len(), 3 + mutations);
-    assert_eq!(read, 0, "the surviving receipt must spare every read");
-}
-
-/// Every timing line of one stage.
-fn stage_lines(timing: &Path, stage: &str) -> Vec<Value> {
-    fs::read_to_string(timing)
-        .expect("timing report")
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("one JSON object per line"))
-        .filter(|line| line["stage"] == stage)
-        .collect()
+    assert!(!read, "the surviving receipt must spare every read");
 }
 
 /// The generation a mutation published.
@@ -868,18 +755,9 @@ fn copied_generation_keeps_reproducible_bytes() {
     }
     for (command, args, input) in cases {
         copy_dir(&base, &fixture.store);
-        let timing = folder.join(format!("timing-{command}.jsonl"));
-        let output = execute_with_input(
-            fixture.command(command, args).env(TIMING_ENV, &timing),
-            input,
-        );
+        let output = execute_with_input(&mut fixture.command(command, args), input);
         let generation = generation_of(&json_output(&output));
         let files = digests(&generation);
-        for stage in ["copy_candidate", "seal_hash", "admit_hash"] {
-            for line in stage_lines(&timing, stage) {
-                eprintln!("{command} {line}");
-            }
-        }
         // The vector tier is reproducible: after a delete or an append its
         // bytes are the ones the serial, byte-copying path wrote at
         // 0739334b; a compact keeps the predecessor's (cloned, and its
@@ -1203,49 +1081,15 @@ fn b3b_compiled_tokenizer_matches_the_ordinary_build() {
     }
 }
 
-/// Full-flush counts (`syncs`) of the copy and seal stages of one delete of
-/// `alpha.md` on a copy of `base`.
-fn delete_flushes(fixture: &Fixture, base: &Path, tag: &str) -> (u64, u64) {
-    let folder = fixture.directory.path();
-    if fixture.store.exists() {
-        fs::rename(&fixture.store, folder.join(format!("{tag}-aside"))).expect("set aside");
-    }
-    copy_dir(base, &fixture.store);
-    let timing = folder.join(format!("timing-{tag}.jsonl"));
-    let mut child = fixture.command("delete", &["alpha.md"]);
-    child.env(TIMING_ENV, &timing);
-    assert_eq!(
-        json_output(&execute(&mut child))["data"]["deleted"],
-        1,
-        "{tag}"
-    );
-    let syncs = |stage: &str| -> u64 {
-        stage_lines(&timing, stage)
-            .iter()
-            .map(|line| line["syncs"].as_u64().expect("syncs"))
-            .sum()
-    };
-    (syncs("copy_candidate"), syncs("seal_flush"))
-}
-
-/// On APFS (the test temp folder on macOS) a delete's copy and seal make
-/// exactly one full flush, the seal's last; before plain candidate flushes
-/// every copied and sealed object got one (about 41 per call on the measured
-/// store).
+/// A store sealed with plain candidate flushes and one final full flush
+/// opens, verifies and accepts mutations. Which objects a seal flushes, and
+/// how, cannot be seen from outside the process; the unit tests beside
+/// `sync_tree_with` record every flush.
 #[test]
-fn c3_seal_ends_with_one_full_flush_and_round_trips() {
+fn c3_sealed_store_round_trips() {
     let fixture = Fixture::lexical_store();
-    let base = fixture.directory.path().join("c3-base");
-    copy_dir(&fixture.store, &base);
-    let flushes = delete_flushes(&fixture, &base, "c3");
-    eprintln!("full flushes (copy_candidate, seal_flush): {flushes:?}");
-    if cfg!(target_vendor = "apple") {
-        assert_eq!(
-            flushes,
-            (0, 1),
-            "a seal must leave exactly its final full flush"
-        );
-    }
+    let deleted = execute(&mut fixture.command("delete", &["alpha.md"]));
+    assert_eq!(json_output(&deleted)["data"]["deleted"], 1);
     // The store opens, verifies and accepts mutations.
     assert_eq!(fixture.hit_names(), ["beta.md", "gamma.md"]);
     let deleted = execute(&mut fixture.command("delete", &["beta.md"]));

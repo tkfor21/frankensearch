@@ -423,10 +423,7 @@ impl Producer {
                 reason: "producer changed during retained-batch admission".to_owned(),
             });
         }
-        {
-            let _stage = frankensearch_core::exp::stage("identity_check");
-            FsfsRuntime::validate_vector_producer_identity(&index, &identity)?;
-        }
+        FsfsRuntime::validate_vector_producer_identity(&index, &identity)?;
         Ok(Self {
             embedder,
             identity,
@@ -924,7 +921,6 @@ impl FsfsRuntime {
                         producer.embedder.as_ref(),
                     )?;
                 }
-                let _stage = frankensearch_core::exp::stage("vector_mutate");
                 index.append_batch(entries)?;
             }
             let new_rows = entries
@@ -943,21 +939,14 @@ impl FsfsRuntime {
                     documents.contains_key(source) && !new_rows.contains(row.as_str())
                 })
                 .collect::<Vec<_>>();
-            {
-                let _stage = frankensearch_core::exp::stage("vector_mutate");
-                index.soft_delete_batch(&retired.iter().map(String::as_str).collect::<Vec<_>>())?;
-            }
-            {
-                let _stage = frankensearch_core::exp::stage("vector_rewrite");
-                index.compact()?;
-                index.vacuum()?;
-            }
+            index.soft_delete_batch(&retired.iter().map(String::as_str).collect::<Vec<_>>())?;
+            index.compact()?;
+            index.vacuum()?;
         }
         retained_search_checkpoint(cx)?;
         lease.fence("retained batch catalog mutation")?;
         let catalog_path = candidate.resolve_storage_db_path()?;
         if catalog_path.try_exists()? {
-            let _stage = frankensearch_core::exp::stage("catalog");
             let storage = Storage::open(PipelineStorageConfig {
                 db_path: catalog_path,
                 ..PipelineStorageConfig::default()

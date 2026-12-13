@@ -1183,7 +1183,7 @@ impl CopyStats {
     }
 
     fn sync(&self, file: &File) -> std::io::Result<()> {
-        crate::generation_store::sync_candidate_counted(file, self.plain_flush)
+        crate::generation_store::sync_candidate(file, self.plain_flush)
     }
 }
 
@@ -1329,7 +1329,6 @@ pub(super) fn copy_selected_generation_except(
     destination: &Path,
     rewritten: &Rewritten,
 ) -> SearchResult<PublishedGeneration> {
-    let _stage = frankensearch_core::exp::stage("copy_candidate");
     retained_search_checkpoint(cx)?;
     let predecessor = store.active(cx)?.ok_or_else(|| {
         reuse_error("no complete generation has been published; index the store first")
@@ -2006,8 +2005,6 @@ fn copy_bytes(
         output.write_all(&buffer[..count])?;
         digest.update(&buffer[..count]);
     }
-    frankensearch_core::exp::count_read(copied);
-    frankensearch_core::exp::count_write(copied);
     if copied != expected || input.metadata()?.len() != expected {
         return Err(reuse_error(
             "predecessor artifact changed length during copying",
@@ -2029,7 +2026,6 @@ fn verify_copy(cx: &Cx, target: &Path, sha256: &[u8; 32]) -> SearchResult<()> {
         if count == 0 {
             break;
         }
-        frankensearch_core::exp::count_read(count as u64);
         copied_digest.update(&buffer[..count]);
     }
     if *sha256 != <[u8; 32]>::from(copied_digest.finalize()) {
@@ -2098,7 +2094,6 @@ fn hash_clone(
         }
         digest.update(&buffer[..count]);
     }
-    frankensearch_core::exp::count_read(copied);
     if copied != expected || input.metadata()?.len() != expected {
         return Err(reuse_error(
             "predecessor artifact changed length during copying",

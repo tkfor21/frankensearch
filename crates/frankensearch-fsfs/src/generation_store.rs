@@ -677,7 +677,6 @@ impl GenerationBuild {
             self.allow_inherited_files,
         )?;
         let temporary = self.store.root.join(format!(".FSFS-CURRENT-{}", self.id));
-        let _stage = frankensearch_core::exp::stage("pointer_switch");
         write_new_synced(&temporary, &pointer)?;
         precommit(cx)?;
         checkpoint(cx)?;
@@ -705,10 +704,7 @@ impl GenerationBuild {
         // No cancellation point follows the linearization point. An observed
         // cancel cannot turn an already visible commit into a claimed abort.
         match File::open(&self.store.root).and_then(|directory| directory.sync_all()) {
-            Ok(()) => {
-                frankensearch_core::exp::count_sync();
-                Ok(GenerationPublication::Durable(generation))
-            }
+            Ok(()) => Ok(GenerationPublication::Durable(generation)),
             Err(source) => {
                 Ok(GenerationPublication::VisibleButDurabilityUncertain { generation, source })
             }
@@ -727,10 +723,7 @@ impl GenerationBuild {
         reject_published_write(&self.path)?;
         validate(cx, &self.path)?;
         checkpoint(cx)?;
-        let files = {
-            let _stage = frankensearch_core::exp::stage("seal_hash");
-            inventory(cx, &self.path, false)?
-        };
+        let files = inventory(cx, &self.path, false)?;
         if files.is_empty() {
             return Err(invalid(&self.path, "cannot publish an empty bundle"));
         }
@@ -756,28 +749,21 @@ impl GenerationBuild {
         } else {
             write_new_synced(&manifest_path, &bytes)?;
         }
-        {
-            let _stage = frankensearch_core::exp::stage("seal_flush");
-            sync_tree_with(cx, &self.path, 0, &flush)?;
-            let generations = File::open(self.store.root.join(GENERATIONS))?;
-            sync_candidate_counted(&generations, flush.plain_for_open(&generations)?)?;
-            // Every file and directory above reached the device with a
-            // plain fsync; this one full flush drains the device's cache,
-            // which fcntl(2) documents persists all of them (same device).
-            if flush.plain {
-                full_flush(&open_regular(&manifest_path)?)?;
-            }
+        sync_tree_with(cx, &self.path, 0, &flush)?;
+        let generations = File::open(self.store.root.join(GENERATIONS))?;
+        sync_candidate(&generations, flush.plain_for_open(&generations)?)?;
+        // Every file and directory above reached the device with a
+        // plain fsync; this one full flush drains the device's cache,
+        // which fcntl(2) documents persists all of them (same device).
+        if flush.plain {
+            full_flush(&open_regular(&manifest_path)?)?;
         }
         // Detect modifications during validation/sealing before any selection
         // change. Published readers also recheck this inventory on admission.
-        let observed = {
-            let _stage = frankensearch_core::exp::stage("seal_hash");
-            let observed = observed_inventory(cx, &self.path, true, &ReceiptHints::new())?;
-            if !same_artifacts(&observed, &manifest.files) {
-                return Err(invalid(&self.path, "bundle changed while being sealed"));
-            }
-            observed
-        };
+        let observed = observed_inventory(cx, &self.path, true, &ReceiptHints::new())?;
+        if !same_artifacts(&observed, &manifest.files) {
+            return Err(invalid(&self.path, "bundle changed while being sealed"));
+        }
         // The next process admitting this generation reads only the files
         // whose stamps were not yet settled when hashed here.
         digest_receipt::write(
@@ -1767,8 +1753,6 @@ fn hash_file_observed(
             .ok_or_else(|| invalid(path, "artifact length overflow"))?;
         hasher.update(&buffer[..count]);
     }
-    frankensearch_core::exp::count_file();
-    frankensearch_core::exp::count_read(total);
     let sha256: [u8; 32] = hasher.finalize().into();
     #[cfg(unix)]
     let recordable = (total == stamp.bytes() && digest_memo::Stamp::of(&file.metadata()?) == stamp)
@@ -2784,7 +2768,7 @@ fn sync_tree_with(cx: &Cx, root: &Path, depth: usize, flush: &TreeFlush) -> Sear
             if !flush.skips(&metadata) {
                 let plain = flush.plain_for(&metadata);
                 flush.record(&path, plain);
-                sync_candidate_counted(&open_regular(&path)?, plain)?;
+                sync_candidate(&open_regular(&path)?, plain)?;
             }
         } else {
             return Err(invalid(
@@ -2796,7 +2780,7 @@ fn sync_tree_with(cx: &Cx, root: &Path, depth: usize, flush: &TreeFlush) -> Sear
     let directory = File::open(root)?;
     let plain = flush.plain_for_open(&directory)?;
     flush.record(root, plain);
-    sync_candidate_counted(&directory, plain)?;
+    sync_candidate(&directory, plain)?;
     Ok(())
 }
 
@@ -2927,23 +2911,13 @@ impl TreeFlush {
 
 /// Flush a file or directory of an unpublished candidate: `sync_all` (a full
 /// flush) when `plain` is false, else a plain `fsync(2)` that hands the data
-/// to the device without draining its cache. Counts nothing.
+/// to the device without draining its cache.
 pub(crate) fn sync_candidate(file: &File, plain: bool) -> std::io::Result<()> {
     if plain {
         plain_fsync(file)
     } else {
         file.sync_all()
     }
-}
-
-/// [`sync_candidate`] that counts a full flush in the experiment counters;
-/// a plain `fsync` is not counted.
-pub(crate) fn sync_candidate_counted(file: &File, plain: bool) -> std::io::Result<()> {
-    sync_candidate(file, plain)?;
-    if !plain {
-        frankensearch_core::exp::count_sync();
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -2965,7 +2939,6 @@ fn full_flush(file: &File) -> std::io::Result<()> {
     rustix::fs::fcntl_fullfsync(file)?;
     #[cfg(not(target_vendor = "apple"))]
     file.sync_all()?;
-    frankensearch_core::exp::count_sync();
     Ok(())
 }
 
@@ -3214,15 +3187,12 @@ fn stage_activation_pointer(
                 ));
             }
             open_regular(&path)?.sync_all()?;
-            frankensearch_core::exp::count_sync();
         }
         Err(error) => return Err(error),
     }
     File::open(&directory)?.sync_all()?;
-    frankensearch_core::exp::count_sync();
     // The directory itself may have been created by this first activation.
     File::open(root)?.sync_all()?;
-    frankensearch_core::exp::count_sync();
     checkpoint(cx)?;
     Ok(format!("{HISTORY_POINTER_MAGIC}\n{id}\n{manifest_sha256}\n{sha256}\n").into_bytes())
 }
@@ -3321,7 +3291,6 @@ fn write_new_synced(path: &Path, bytes: &[u8]) -> SearchResult<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    frankensearch_core::exp::count_sync();
     Ok(())
 }
 
