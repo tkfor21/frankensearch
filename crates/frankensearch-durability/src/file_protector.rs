@@ -535,7 +535,6 @@ impl FileProtector {
 
         let sidecar_path = Self::sidecar_path(path);
         write_durable(&sidecar_path, &trailer)?;
-        frankensearch_core::exp::count_write(trailer.len() as u64);
 
         info!(
             path = %path.display(),
@@ -1630,9 +1629,7 @@ fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
         .parent()
         .filter(|candidate| !candidate.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::File::open(parent)?
-        .sync_all()
-        .inspect(|()| frankensearch_core::exp::count_sync())
+    fs::File::open(parent)?.sync_all()
 }
 
 /// Write `data` to `path` and fsync before returning so the content is
@@ -1671,7 +1668,6 @@ pub(crate) fn publish_durable(
     let mut staged = builder.tempfile_in(parent)?;
     write(staged.as_file_mut())?;
     staged.as_file().sync_all()?;
-    frankensearch_core::exp::count_sync();
     staged.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]
     sync_parent_directory(path)?;

@@ -3717,10 +3717,6 @@ impl VectorIndex {
 
         file.set_permissions(incumbent.metadata()?.permissions())?;
         file.sync_all()?;
-        frankensearch_core::exp::count_sync();
-        if frankensearch_core::exp::timing_enabled() {
-            frankensearch_core::exp::count_write(file.metadata().map_or(0, |meta| meta.len()));
-        }
         // Map and validate the exact staged descriptor, with its exclusive
         // lock already held before rename. A contender can observe only a
         // locked predecessor or a locked successor at the published path.
@@ -6684,7 +6680,6 @@ pub(crate) fn sync_parent_directory(path: &Path) -> SearchResult<()> {
     // directory entry belongs to the current directory just like `./name`.
     let dir = File::open(snapshot_parent_or_current(path))?;
     dir.sync_all()?;
-    frankensearch_core::exp::count_sync();
     Ok(())
 }
 

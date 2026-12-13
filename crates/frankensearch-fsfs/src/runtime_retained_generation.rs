@@ -1358,26 +1358,18 @@ impl FsfsRuntime {
                     .into_iter()
                     .filter(|row| target_sources.contains(semantic_windows::source_id(row)))
                     .collect::<Vec<_>>();
-                {
-                    let _stage = frankensearch_core::exp::stage("vector_mutate");
-                    index
-                        .soft_delete_batch(&rows.iter().map(String::as_str).collect::<Vec<_>>())?;
-                }
+                index.soft_delete_batch(&rows.iter().map(String::as_str).collect::<Vec<_>>())?;
                 // Freeze the candidate without a pending WAL. These ordinary
                 // rewrites also invalidate old repair symbols before fresh
                 // protection, so repair cannot resurrect a deleted document.
-                {
-                    let _stage = frankensearch_core::exp::stage("vector_rewrite");
-                    index.compact()?;
-                    index.vacuum()?;
-                }
+                index.compact()?;
+                index.vacuum()?;
             }
         }
         retained_search_checkpoint(cx)?;
         candidate_lease.fence("complete-generation delete metadata mutation")?;
         let catalog_path = candidate.resolve_storage_db_path()?;
         if catalog_path.exists() {
-            let _stage = frankensearch_core::exp::stage("catalog");
             let storage = Storage::open(PipelineStorageConfig {
                 db_path: catalog_path,
                 ..PipelineStorageConfig::default()
@@ -1533,10 +1525,8 @@ impl FsfsRuntime {
                 continue;
             }
             let mut index = Self::open_vector_index_for_mutation(&path)?;
-            let (compact, vacuum) = {
-                let _stage = frankensearch_core::exp::stage("vector_rewrite");
-                (index.compact()?, index.vacuum()?)
-            };
+            let compact = index.compact()?;
+            let vacuum = index.vacuum()?;
             let stats = serde_json::json!({
                 "main_records_before": compact.main_records_before,
                 "wal_records_merged": compact.wal_records,

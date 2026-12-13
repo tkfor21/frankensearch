@@ -23,7 +23,6 @@ pub mod decision_plane;
 pub mod distributed_observability;
 pub mod e2e_artifact;
 pub mod error;
-pub mod exp;
 pub mod explanation;
 pub mod filter;
 pub mod fingerprint;
