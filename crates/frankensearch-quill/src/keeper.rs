@@ -1891,7 +1891,7 @@ pub fn plan_tier_merge(
 /// Snapshot callers supply the section-table projection, avoiding the
 /// conservative file-size bound needed by the manifest-only public planner.
 ///
-/// `balanced` is experiment E3 ([`crate::config::QuillConfig::balanced_tier_merges`]):
+/// `balanced` is [`crate::config::QuillConfig::balanced_tier_merges`]:
 /// a window in which one source outweighs all the others together, in file
 /// bytes, is skipped, unless the manifest holds more than
 /// [`crate::config::BALANCED_TIER_MERGE_CAP_FANOUTS`] times `fanout` segments.
@@ -1960,7 +1960,7 @@ pub(crate) fn plan_tier_merge_with_fit(
     Ok(None)
 }
 
-/// Experiment E3: whether one source's file is larger than all the other
+/// Balanced tier merges: whether one source's file is larger than all the other
 /// sources' files together, so merging the window would mostly rewrite it.
 fn tier_window_is_dominated(sources: &[ManifestSegment]) -> bool {
     let total = sources

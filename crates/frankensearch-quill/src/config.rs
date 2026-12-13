@@ -50,7 +50,7 @@ pub const DEFAULT_MAX_VISIBILITY_LAG_MS: u64 = 1_000;
 /// Defaults are deterministic constants, not environment-dependent values.
 #[derive(Debug, Clone, PartialEq)]
 // Independent engine switches, not states of one machine; the fourth is
-// experiment E3's `balanced_tier_merges`.
+// `balanced_tier_merges`.
 #[allow(clippy::struct_excessive_bools)]
 pub struct QuillConfig {
     /// Logical Scribe accumulation budget.
@@ -175,7 +175,8 @@ pub struct QuillConfig {
     /// index. Unusable caches and unsupported storage fall back to full checks.
     /// See [`crate::KeeperSnapshot::open_with_local_receipts`].
     pub read_open_receipt_directory: Option<std::path::PathBuf>,
-    /// Experiment E3 (off by default): skip a same-tier merge window in which
+    /// Balanced tier merges (off by default; fsfs's one-shot mutations turn
+    /// it on, the conformance gauntlet keeps it off): skip a same-tier merge window in which
     /// one segment is larger, in file bytes, than all the others together.
     ///
     /// Without it, a segment produced by a tier merge usually stays in the
@@ -191,7 +192,7 @@ pub struct QuillConfig {
 }
 
 /// Segment-count cap, in multiples of `tier_fanout`, above which experiment
-/// E3's [`QuillConfig::balanced_tier_merges`] stops skipping windows.
+/// [`QuillConfig::balanced_tier_merges`] stops skipping windows.
 pub const BALANCED_TIER_MERGE_CAP_FANOUTS: usize = 4;
 
 impl Default for QuillConfig {

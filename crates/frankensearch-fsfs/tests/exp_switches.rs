@@ -1208,66 +1208,58 @@ fn quill_segments(generation: &Path) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// Segment bytes the ordinary (unbalanced) tier policy wrote for the 64
+/// one-document appends below, measured at 6bb3ab8e before balanced tier
+/// merges became fsfs's default (E3 wrote 131,072 there).
+const ORDINARY_POLICY_SEGMENT_BYTES: u64 = 173_952;
+
 #[test]
-fn e3_one_document_appends_rewrite_fewer_segment_bytes() {
+fn one_document_appends_rewrite_fewer_segment_bytes_than_the_ordinary_policy() {
     let fixture = Fixture::lexical_store();
-    let folder = fixture.directory.path().to_path_buf();
-    let base = folder.join("e3-base");
-    copy_dir(&fixture.store, &base);
-    fs::rename(&fixture.store, folder.join("e3-indexed")).expect("set the indexed store aside");
-    let mut results = Vec::new();
-    for (label, switches) in [("off", &[][..]), ("e3", &["FSFS_EXP_E3"][..])] {
-        copy_dir(&base, &fixture.store);
-        let mut previous = quill_segments(
-            &fixture
-                .store
-                .join("generations")
-                .join(fixture.current_generation()),
-        );
-        let mut written = 0_u64;
-        let mut peak = previous.len();
-        for n in 0..64 {
-            let input =
-                format!("{{\"id\":\"e3-{n}.md\",\"text\":\"sharedtoken e3token number {n}\"}}\n");
-            let generation = fixture.mutate("append-batch", &[], input.as_bytes(), switches);
-            let current = quill_segments(&generation);
-            written += current
-                .iter()
-                .filter(|(name, _)| !previous.contains_key(*name))
-                .map(|(_, len)| len)
-                .sum::<u64>();
-            peak = peak.max(current.len());
-            previous = current;
-        }
-        let hits = fixture.ranked_hits("e3token", &[]);
-        let shared = fixture.ranked_hits("sharedtoken", &[]);
-        eprintln!(
-            "E3 {label}: 64 one-document appends wrote {written} segment bytes; peak {peak} segments, final {}",
-            previous.len()
-        );
-        // A switch-off delete and search on the result.
-        let deleted = execute(&mut fixture.command("delete", &["e3-5.md"]));
-        assert_eq!(json_output(&deleted)["data"]["deleted"], 1, "{label}");
-        let after = fixture.ranked_hits("e3token", &[]);
-        assert_eq!(after.len() + 1, hits.len(), "{label}");
-        assert!(
-            after.iter().all(|(path, _)| !path.ends_with("e3-5.md")),
-            "{label}"
-        );
-        fs::rename(&fixture.store, folder.join(format!("e3-{label}")))
-            .expect("set the store aside");
-        results.push((written, peak, hits, shared));
-    }
-    let (off_written, _, off_hits, off_shared) = &results[0];
-    let (on_written, on_peak, on_hits, on_shared) = &results[1];
-    assert!(
-        on_written < off_written,
-        "E3 wrote {on_written}, off {off_written}"
+    let mut previous = quill_segments(
+        &fixture
+            .store
+            .join("generations")
+            .join(fixture.current_generation()),
     );
-    assert!(*on_peak <= 32, "E3 peak segment count {on_peak}");
-    assert_eq!(on_hits.len(), 64);
-    assert_eq!(on_hits, off_hits, "e3token results");
-    assert_eq!(on_shared, off_shared, "sharedtoken results");
+    let mut written = 0_u64;
+    let mut peak = previous.len();
+    for n in 0..64 {
+        let input =
+            format!("{{\"id\":\"e3-{n}.md\",\"text\":\"sharedtoken e3token number {n}\"}}\n");
+        let generation = fixture.mutate("append-batch", &[], input.as_bytes(), &[]);
+        let current = quill_segments(&generation);
+        written += current
+            .iter()
+            .filter(|(name, _)| !previous.contains_key(*name))
+            .map(|(_, len)| len)
+            .sum::<u64>();
+        peak = peak.max(current.len());
+        previous = current;
+    }
+    eprintln!(
+        "64 one-document appends wrote {written} segment bytes; peak {peak} segments, final {}",
+        previous.len()
+    );
+    assert!(
+        written < ORDINARY_POLICY_SEGMENT_BYTES,
+        "wrote {written} segment bytes, the ordinary policy {ORDINARY_POLICY_SEGMENT_BYTES}"
+    );
+    assert!(peak <= 32, "peak segment count {peak}");
+
+    let hits = fixture.ranked_hits("e3token", &[]);
+    assert_eq!(hits.len(), 64);
+    let shared = fixture.ranked_hits("sharedtoken", &[]);
+    assert!(
+        shared.len() > hits.len(),
+        "sharedtoken finds the fixture's documents and the 64 appends"
+    );
+    // Deletes stay applied through the merges.
+    let deleted = execute(&mut fixture.command("delete", &["e3-5.md"]));
+    assert_eq!(json_output(&deleted)["data"]["deleted"], 1);
+    let after = fixture.ranked_hits("e3token", &[]);
+    assert_eq!(after.len() + 1, hits.len());
+    assert!(after.iter().all(|(path, _)| !path.ends_with("e3-5.md")));
 }
 
 /// A copy of the Potion model directory of the verified cache, under

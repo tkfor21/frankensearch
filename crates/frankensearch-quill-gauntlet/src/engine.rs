@@ -319,7 +319,7 @@ impl QuillConfigReceipt {
             // knob: subjects always open with full checks (`to_config` sets
             // `None`), so the receipt does not record it.
             read_open_receipt_directory: _,
-            // Experiment E3, off by default and never enabled for gauntlet
+            // Balanced tier merges, off by default and never enabled for gauntlet
             // subjects (`to_config` sets `false`); not recorded, so a
             // receipt keeps its v1 shape.
             balanced_tier_merges: _,
