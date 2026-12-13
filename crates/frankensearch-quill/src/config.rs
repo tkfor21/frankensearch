@@ -185,7 +185,7 @@ pub struct QuillConfig {
     /// comparable to the larger one, so each row is rewritten about
     /// `log2(tier width)` times instead of once per `tier_fanout - 1` new
     /// segments. While the manifest holds more than
-    /// [`BALANCED_TIER_MERGE_CAP_FANOUTS`]` * tier_fanout` segments the
+    /// [`BALANCED_TIER_MERGE_CAP_FANOUTS`] times `tier_fanout` segments the
     /// ordinary rule applies, which bounds the segment count.
     pub balanced_tier_merges: bool,
 }
