@@ -585,7 +585,7 @@ impl CompactUnigram {
         })
     }
 
-    /// Experiment B3b: assemble a model from a checksummed compiled cache,
+    /// Assemble a model from a checksummed compiled cache,
     /// with the same vocabulary admission as [`Self::new`] but the trie as
     /// cached (it was built from this vocabulary by [`PieceTrie::build`] or
     /// admitted by [`PieceTrie::matches_vocab`] when the cache was written).
@@ -804,7 +804,7 @@ impl<'de> Deserialize<'de> for CompactUnigram {
                 return Err(serde::de::Error::missing_field("type"));
             }
         }
-        // Experiment B3b: a model decoded from the compiled cache stands in
+        // A model decoded from the compiled cache stands in
         // for the vocabulary the cache's document omits. The slot is only
         // ever filled by `load_compiled_tokenizer`.
         if let Some(model) = PREBUILT_MODEL.with(|slot| slot.borrow_mut().take()) {
@@ -834,7 +834,7 @@ pub(super) fn is_unigram_tokenizer(content: &str) -> bool {
         .is_ok_and(|document| document.model.kind.as_deref() == Some("Unigram"))
 }
 
-/// Filename of the experiment-B3b compiled tokenizer cache next to
+/// Filename of the compiled tokenizer cache next to
 /// `tokenizer.json`: the whole compact tokenizer (the document without its
 /// vocabulary, the vocabulary, and the trie), keyed by the SHA-256 of the
 /// `tokenizer.json` bytes it was built from.
