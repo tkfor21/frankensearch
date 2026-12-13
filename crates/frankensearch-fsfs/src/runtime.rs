@@ -26607,18 +26607,11 @@ impl FsfsRuntime {
         // leaves the merge's inputs named by MANIFEST.prev and so on disk:
         // a complete-generation candidate then sealed them too, a second copy
         // of every merged row (bd-dnqgr).
-        //
-        // Balanced tier merges: a dominant segment in the small tier is not
-        // re-merged with each handful of new segments, so a run of one-shot
-        // appends rewrites each row about log2(tier width) times instead of
-        // once per merge (measured: 6.5% off an 11,000-document rebuild in
-        // 64-document calls).
         QuillConfig {
             bulk_load_mode: true,
             max_ingest_shards: 1,
             deterministic_ingest: true,
             quarantine_on_unrepairable: true,
-            balanced_tier_merges: true,
             ..QuillConfig::default()
         }
     }

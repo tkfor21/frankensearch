@@ -49,9 +49,6 @@ pub const DEFAULT_MAX_VISIBILITY_LAG_MS: u64 = 1_000;
 ///
 /// Defaults are deterministic constants, not environment-dependent values.
 #[derive(Debug, Clone, PartialEq)]
-// Independent engine switches, not states of one machine; the fourth is
-// `balanced_tier_merges`.
-#[allow(clippy::struct_excessive_bools)]
 pub struct QuillConfig {
     /// Logical Scribe accumulation budget.
     ///
@@ -175,25 +172,7 @@ pub struct QuillConfig {
     /// index. Unusable caches and unsupported storage fall back to full checks.
     /// See [`crate::KeeperSnapshot::open_with_local_receipts`].
     pub read_open_receipt_directory: Option<std::path::PathBuf>,
-    /// Balanced tier merges (off by default; fsfs's one-shot mutations turn
-    /// it on, the conformance gauntlet keeps it off): skip a same-tier merge window in which
-    /// one segment is larger, in file bytes, than all the others together.
-    ///
-    /// Without it, a segment produced by a tier merge usually stays in the
-    /// small tier and is rewritten by every later merge of its tier, together
-    /// with `tier_fanout - 1` new segments, until it outgrows the tier. With
-    /// it, new segments merge among themselves until their merged outputs are
-    /// comparable to the larger one, so each row is rewritten about
-    /// `log2(tier width)` times instead of once per `tier_fanout - 1` new
-    /// segments. While the manifest holds more than
-    /// [`BALANCED_TIER_MERGE_CAP_FANOUTS`] times `tier_fanout` segments the
-    /// ordinary rule applies, which bounds the segment count.
-    pub balanced_tier_merges: bool,
 }
-
-/// Segment-count cap, in multiples of `tier_fanout`, above which experiment
-/// [`QuillConfig::balanced_tier_merges`] stops skipping windows.
-pub const BALANCED_TIER_MERGE_CAP_FANOUTS: usize = 4;
 
 impl Default for QuillConfig {
     fn default() -> Self {
@@ -214,7 +193,6 @@ impl Default for QuillConfig {
             max_visibility_lag_ms: DEFAULT_MAX_VISIBILITY_LAG_MS,
             quarantine_on_unrepairable: false,
             read_open_receipt_directory: None,
-            balanced_tier_merges: false,
         }
     }
 }
@@ -359,7 +337,6 @@ mod tests {
                 max_visibility_lag_ms: 1_000,
                 quarantine_on_unrepairable: false,
                 read_open_receipt_directory: None,
-                balanced_tier_merges: false,
             }
         );
         assert!(QuillConfig::default().validate().is_ok());
